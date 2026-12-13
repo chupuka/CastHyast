@@ -1,9 +1,13 @@
-use crate::audio::Recorder;
-use crate::config::{Config, RecordMode};
-use crate::tray::{self, TrayAction};
-use crate::{api, hotkey, inject};
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
+use crate::api;
+use crate::audio::{list_input_devices, Recorder};
+use crate::config::{Config, ProxyMode, RecordMode};
+use crate::platform::{self, TrayAction};
+use crate::ui::*;
+use egui::{
+    Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
+};
 use global_hotkey::HotKeyState;
+use std::fmt::Write as _;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,16 +20,14 @@ enum Status {
     Error(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum PillStyle {
-    Ghost,
-    Primary,
-    Danger,
+enum UpdateEvent {
+    CheckDone(Result<Option<(String, String)>, String>),
+    DownloadDone(Result<String, String>),
 }
 
 pub struct CastApp {
     config: Config,
-    watcher: Option<hotkey::Watcher>,
+    watcher: Option<platform::Watcher>,
     hotkey_error: String,
     recorder: Recorder,
     runtime: tokio::runtime::Runtime,
@@ -33,19 +35,23 @@ pub struct CastApp {
     show_settings: bool,
     started_at: Option<Instant>,
     done_at: Option<Instant>,
-    last_text: String,
     notice: String,
     events: Option<tokio::sync::mpsc::Receiver<api::WorkerEvent>>,
     positioned: bool,
     window_size: Vec2,
-    tray: Option<tray::Tray>,
+    tray: Option<platform::Tray>,
     tray_error: String,
     tray_category: u8,
     hidden: bool,
+    exit_requested: bool,
     woke_for_recording: bool,
     show_rx: Option<mpsc::Receiver<()>>,
+    instance_rx: Option<mpsc::Receiver<()>>,
     noise: Option<TextureHandle>,
-    wave_levels: Vec<f32>,
+    wave_levels: [f32; 36],
+    wave_vel: [f32; 36],
+    shock_started_at: Option<Instant>,
+    shimmer_started_at: Option<Instant>,
     current_level: f32,
     bg_phase: f32,
     frame_dt: f32,
@@ -54,8 +60,34 @@ pub struct CastApp {
     blob_strength: [f32; 3],
     last_polled_pos: Option<Pos2>,
     expected_pos: Option<Pos2>,
-    last_pos_save: Instant,
-    morph_quiet_until: Instant,
+    pending_pos: Option<Pos2>,
+    pending_pos_at: Option<Instant>,
+    pos_dragging: bool,
+    pos_release_pending: bool,
+    morph_quiet_until: Option<Instant>,
+    settings_tab: u8,
+    show_whisper_key: bool,
+    show_llm_key: bool,
+    saved_at: Option<Instant>,
+    update_rx: Option<tokio::sync::mpsc::Receiver<UpdateEvent>>,
+    update_version: Option<String>,
+    update_url: Option<String>,
+    update_status: String,
+    update_checking: bool,
+    update_downloading: bool,
+    status_hash: u64,
+    status_fade_at: Option<Instant>,
+    scratch: String,
+    field_ids: [Option<egui::Id>; 13],
+    mic_devices: Vec<String>,
+    exit_ip: String,
+    ssh_notice: String,
+    generated_pubkey: String,
+    probe_rx: Option<tokio::sync::mpsc::Receiver<Result<String, String>>>,
+    keygen_rx: Option<mpsc::Receiver<(Result<String, String>, std::path::PathBuf)>>,
+    tunnel_was_connected: bool,
+    ssh_port_text: String,
+    local_port_text: String,
 }
 
 impl CastApp {
@@ -69,14 +101,15 @@ impl CastApp {
         visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
         visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
+        visuals.selection.bg_fill = Color32::from_white_alpha(45);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_white_alpha(80));
         creation.egui_ctx.set_visuals(visuals);
-
         let config = Config::load();
-        let (watcher, hotkey_error) = match hotkey::Watcher::new(&config.hotkey) {
+        let (watcher, hotkey_error) = match platform::Watcher::new(&config.hotkey) {
             Ok(watcher) => (Some(watcher), String::new()),
             Err(error) => (None, error),
         };
-        let (tray, tray_error) = match tray::Tray::new() {
+        let (tray, tray_error) = match platform::Tray::new() {
             Ok(tray) => (Some(tray), String::new()),
             Err(error) => (None, error),
         };
@@ -85,29 +118,35 @@ impl CastApp {
             .enable_all()
             .build()
             .expect("Не удалось создать асинхронный рантайм");
-        Self {
+        let ssh_port_text = config.ssh.ssh_port.to_string();
+        let local_port_text = config.ssh.local_port.to_string();
+        let mut app = Self {
             config,
             watcher,
             hotkey_error,
-            recorder: Recorder::new(),
+            recorder: Recorder::new(runtime.handle().clone()),
             runtime,
             status: Status::Idle,
             show_settings: false,
             started_at: None,
             done_at: None,
-            last_text: String::new(),
             notice: String::new(),
             events: None,
             positioned: false,
-            window_size: Vec2::new(440.0, 132.0),
+            window_size: Vec2::new(440.0, 108.0),
             tray,
             tray_error,
             tray_category: 0,
             hidden: false,
+            exit_requested: false,
             woke_for_recording: false,
             show_rx: None,
+            instance_rx: platform::take_show_receiver(),
             noise: Some(make_noise(&creation.egui_ctx)),
-            wave_levels: vec![0.08; 24],
+            wave_levels: [0.08; 36],
+            wave_vel: [0.0; 36],
+            shock_started_at: None,
+            shimmer_started_at: None,
             current_level: 0.0,
             bg_phase: 0.0,
             frame_dt: 0.016,
@@ -120,9 +159,42 @@ impl CastApp {
             blob_strength: [0.55, 0.5, 0.42],
             last_polled_pos: None,
             expected_pos: None,
-            last_pos_save: Instant::now(),
-            morph_quiet_until: Instant::now(),
+            pending_pos: None,
+            pending_pos_at: None,
+            pos_dragging: false,
+            pos_release_pending: false,
+            morph_quiet_until: None,
+            settings_tab: 0,
+            show_whisper_key: false,
+            show_llm_key: false,
+            saved_at: None,
+            update_rx: None,
+            update_version: None,
+            update_url: None,
+            update_status: String::new(),
+            update_checking: false,
+            update_downloading: false,
+            status_hash: 0,
+            status_fade_at: None,
+            scratch: String::new(),
+            field_ids: [None; 13],
+            mic_devices: list_input_devices(),
+            exit_ip: String::new(),
+            ssh_notice: String::new(),
+            generated_pubkey: String::new(),
+            probe_rx: None,
+            keygen_rx: None,
+            tunnel_was_connected: false,
+            ssh_port_text,
+            local_port_text,
+        };
+        if app.config.proxy_mode == ProxyMode::Builtin && app.config.ssh.auto_connect {
+            let _ = crate::ssh_tunnel::global_tunnel().start(&app.config.ssh);
         }
+        if !app.config.github_repo.trim().is_empty() {
+            app.spawn_update_check();
+        }
+        app
     }
 
     fn show_window(&mut self, context: &egui::Context) {
@@ -139,16 +211,25 @@ impl CastApp {
         }
     }
 
+    fn request_exit(&mut self, context: &egui::Context) {
+        self.exit_requested = true;
+        self.config.save();
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn start_recording(&mut self) {
         if matches!(self.status, Status::Recording | Status::Busy(_)) {
             return;
         }
-        match self.recorder.start() {
+        match self.recorder.start(&self.config.mic_device) {
             Ok(()) => {
                 self.status = Status::Recording;
                 self.started_at = Some(Instant::now());
                 self.done_at = None;
                 self.notice.clear();
+                self.wave_vel = [0.0; 36];
+                self.shock_started_at = Some(Instant::now());
+                self.shimmer_started_at = None;
             }
             Err(error) => {
                 self.status = Status::Error(error);
@@ -161,19 +242,12 @@ impl CastApp {
             return;
         }
         self.started_at = None;
-        match self.recorder.finish_wav() {
-            Ok(wav) => {
-                self.status = Status::Busy("Распознаю...".to_string());
-                let (sender, receiver) = tokio::sync::mpsc::channel(16);
-                self.events = Some(receiver);
-                let config = self.config.clone();
-                self.runtime.spawn(async move {
-                    api::run(config, wav, sender).await;
-                });
-            }
-            Err(error) => {
-                self.status = Status::Error(error);
-            }
+        self.status = Status::Busy("Распознаю...".to_string());
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        self.events = Some(receiver);
+        if self.recorder.stop(self.config.clone(), sender).is_err() {
+            self.events = None;
+            self.status = Status::Error("Аудиопоток недоступен".to_string());
         }
     }
 
@@ -183,12 +257,110 @@ impl CastApp {
         self.status = Status::Idle;
     }
 
-    fn poll_hotkey(&mut self, context: &egui::Context) {
-        let state = match self.watcher.as_ref() {
-            Some(watcher) => watcher.poll(),
-            None => None,
+    fn spawn_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        if self.config.github_repo.trim().is_empty() {
+            self.update_status = "Задайте репозиторий GitHub".to_string();
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = "Проверяю обновления...".to_string();
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        self.update_rx = Some(receiver);
+        let config = self.config.clone();
+        self.runtime.spawn(async move {
+            let result = api::fetch_latest_release(&config).await;
+            let _ = sender.send(UpdateEvent::CheckDone(result)).await;
+        });
+    }
+
+    fn start_download(&mut self) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(url) = self.update_url.clone() else {
+            return;
         };
-        let Some(state) = state else {
+        self.update_downloading = true;
+        self.update_status = "Скачиваю обновление...".to_string();
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        self.update_rx = Some(receiver);
+        let config = self.config.clone();
+        self.runtime.spawn(async move {
+            let mapped = api::download_release(&config, &url)
+                .await
+                .map(|path| path.display().to_string());
+            let _ = sender.send(UpdateEvent::DownloadDone(mapped)).await;
+        });
+    }
+
+    fn poll_updates(&mut self, context: &egui::Context) {
+        let Some(mut receiver) = self.update_rx.take() else {
+            return;
+        };
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                UpdateEvent::CheckDone(Ok(Some((version, url)))) => {
+                    self.update_checking = false;
+                    self.update_version = Some(version.clone());
+                    self.update_url = Some(url);
+                    self.update_status = format!("Доступна версия v{version}");
+                }
+                UpdateEvent::CheckDone(Ok(None)) => {
+                    self.update_checking = false;
+                    self.update_status = "Установлена последняя версия".to_string();
+                }
+                UpdateEvent::CheckDone(Err(error)) => {
+                    self.update_checking = false;
+                    self.update_status = format!("Ошибка проверки: {error}");
+                }
+                UpdateEvent::DownloadDone(Ok(path)) => {
+                    self.update_downloading = false;
+                    self.install_update(&path, context);
+                }
+                UpdateEvent::DownloadDone(Err(error)) => {
+                    self.update_downloading = false;
+                    self.update_status = format!("Ошибка загрузки: {error}");
+                }
+            }
+        }
+        self.update_rx = Some(receiver);
+    }
+
+    fn install_update(&mut self, downloaded: &str, context: &egui::Context) {
+        self.config.save();
+        let Ok(current) = std::env::current_exe() else {
+            self.update_status = "Не удалось найти исполняемый файл".to_string();
+            return;
+        };
+        let old_path = std::path::PathBuf::from(format!("{}.old", current.display()));
+        let _ = std::fs::remove_file(&old_path);
+        if let Err(error) = std::fs::rename(&current, &old_path) {
+            self.update_status = format!("Не удалось заменить файл: {error}");
+            return;
+        }
+        if let Err(error) = std::fs::copy(downloaded, &current) {
+            let _ = std::fs::rename(&old_path, &current);
+            self.update_status = format!("Не удалось установить обновление: {error}");
+            return;
+        }
+        let _ = std::fs::remove_file(downloaded);
+        match std::process::Command::new(&current).spawn() {
+            Ok(_) => {
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+                crate::ssh_tunnel::global_tunnel().shutdown();
+                std::process::exit(0);
+            }
+            Err(error) => {
+                self.update_status = format!("Не удалось запустить обновление: {error}");
+            }
+        }
+    }
+
+    fn poll_hotkey(&mut self, context: &egui::Context) {
+        let Some(state) = self.watcher.as_ref().and_then(|watcher| watcher.poll()) else {
             return;
         };
         match self.config.mode {
@@ -219,42 +391,37 @@ impl CastApp {
     }
 
     fn poll_events(&mut self, context: &egui::Context) {
-        let mut received = Vec::new();
-        if let Some(receiver) = self.events.as_mut() {
-            loop {
-                match receiver.try_recv() {
-                    Ok(event) => received.push(event),
-                    Err(_) => break,
-                }
-            }
-        }
-        for event in received {
+        let Some(mut receiver) = self.events.take() else {
+            return;
+        };
+        let mut active = true;
+        while let Ok(event) = receiver.try_recv() {
             match event {
                 api::WorkerEvent::Stage(stage) => {
                     self.status = Status::Busy(stage);
                 }
                 api::WorkerEvent::Done(text) => {
-                    self.last_text = text.clone();
                     self.status = Status::Done;
                     self.done_at = Some(Instant::now());
-                    self.events = None;
+                    self.shimmer_started_at = Some(Instant::now());
+                    active = false;
                     if self.show_settings {
-                        self.notice = match inject::copy(&text) {
+                        self.notice = match platform::copy(&text) {
                             Ok(()) => "Скопировано в буфер обмена".to_string(),
                             Err(error) => error,
                         };
                     } else if self.woke_for_recording {
                         self.woke_for_recording = false;
-                        match inject::copy(&text) {
+                        match platform::copy(&text) {
                             Ok(()) => {
                                 self.hide_window(context);
                                 let auto_insert = self.config.auto_insert;
-                                let (sender, receiver) = mpsc::channel::<()>();
-                                self.show_rx = Some(receiver);
+                                let (sender, rx) = mpsc::channel::<()>();
+                                self.show_rx = Some(rx);
                                 std::thread::spawn(move || {
                                     std::thread::sleep(Duration::from_millis(180));
                                     if auto_insert {
-                                        let _ = inject::paste_only();
+                                        let _ = platform::paste_only();
                                     }
                                     std::thread::sleep(Duration::from_millis(650));
                                     let _ = sender.send(());
@@ -270,7 +437,13 @@ impl CastApp {
                             }
                         }
                     } else {
-                        let result = inject::copy_and_paste(&text, self.config.auto_insert);
+                        let result = platform::copy(&text).and_then(|()| {
+                            if self.config.auto_insert {
+                                platform::paste_only()
+                            } else {
+                                Ok(())
+                            }
+                        });
                         self.notice = match &result {
                             Ok(()) => {
                                 if self.config.auto_insert {
@@ -286,26 +459,42 @@ impl CastApp {
                 api::WorkerEvent::Failed(error) => {
                     self.status = Status::Error(error);
                     self.events = None;
+                    active = false;
                 }
             }
         }
+        if active {
+            self.events = Some(receiver);
+        }
     }
 
-    fn poll_show(&mut self, context: &egui::Context) {
+    fn poll_instance_show(&mut self, context: &egui::Context) {
         let ready = self
-            .show_rx
+            .instance_rx
             .as_ref()
             .map(|receiver| receiver.try_recv().is_ok())
             .unwrap_or(false);
         if ready {
+            self.show_window(context);
+            context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn poll_show(&mut self, context: &egui::Context) {
+        if self
+            .show_rx
+            .as_ref()
+            .map(|receiver| receiver.try_recv().is_ok())
+            .unwrap_or(false)
+        {
             self.show_rx = None;
             self.show_window(context);
         }
     }
 
     fn poll_tray(&mut self, context: &egui::Context) {
-        let action = self.tray.as_ref().and_then(|tray| tray.poll());
-        match action {
+        match self.tray.as_ref().and_then(|tray| tray.poll()) {
             Some(TrayAction::Toggle) => {
                 if self.hidden {
                     self.show_window(context);
@@ -316,12 +505,17 @@ impl CastApp {
             Some(TrayAction::Settings) => {
                 self.show_window(context);
                 self.show_settings = true;
+                self.refresh_mics();
             }
             Some(TrayAction::Quit) => {
-                context.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.request_exit(context);
             }
             None => {}
         }
+    }
+
+    fn refresh_mics(&mut self) {
+        self.mic_devices = list_input_devices();
     }
 
     fn update_tray_icon(&mut self) {
@@ -338,59 +532,83 @@ impl CastApp {
         }
     }
 
-    fn track_position(&mut self, frame: &eframe::Frame) {
-        let Some(window) = frame.winit_window() else {
-            return;
-        };
-        let Ok(position) = window.outer_position() else {
-            return;
-        };
-        let scale = window.scale_factor() as f32;
-        if scale <= 0.0 {
-            return;
-        }
-        let logical = egui::pos2(position.x as f32 / scale, position.y as f32 / scale);
-        let Some(previous) = self.last_polled_pos else {
-            self.last_polled_pos = Some(logical);
-            return;
-        };
-        self.last_polled_pos = Some(logical);
-        if (logical - previous).length() < 1.5 {
-            return;
-        }
-        if Instant::now() < self.morph_quiet_until {
-            return;
-        }
-        if let Some(expected) = self.expected_pos {
-            if (logical - expected).length() < 3.0 {
-                return;
+    fn track_position(&mut self, context: &egui::Context, frame: &eframe::Frame) {
+        let current = context
+            .input(|input| input.viewport().outer_rect)
+            .map(|rect| rect.min)
+            .or_else(|| {
+                let window = frame.winit_window()?;
+                let position = window.outer_position().ok()?;
+                let scale = window.scale_factor() as f32;
+                if scale <= 0.0 {
+                    return None;
+                }
+                Some(egui::pos2(
+                    position.x as f32 / scale,
+                    position.y as f32 / scale,
+                ))
+            });
+        let Some(current) = current else { return };
+        let changed = self
+            .last_polled_pos
+            .map(|previous| (current - previous).length() > 0.5)
+            .unwrap_or(false);
+        self.last_polled_pos = Some(current);
+        if changed {
+            let quiet = self
+                .morph_quiet_until
+                .is_some_and(|until| Instant::now() < until);
+            let expected =
+                matches!(self.expected_pos, Some(expected) if (current - expected).length() < 3.0);
+            if quiet || expected {
+                self.pending_pos = None;
+                self.pending_pos_at = None;
+            } else {
+                self.pending_pos = Some(current);
+                self.pending_pos_at = Some(Instant::now());
             }
         }
-        if self.last_pos_save.elapsed() >= Duration::from_millis(400) {
-            self.config.window_x = Some(logical.x);
-            self.config.window_y = Some(logical.y);
-            self.config.save();
-            self.expected_pos = Some(logical);
-            self.last_pos_save = Instant::now();
+        let debounce_ready = !self.pos_dragging
+            && self
+                .pending_pos_at
+                .map(|at| at.elapsed() >= Duration::from_millis(300))
+                .unwrap_or(false);
+        if self.pos_release_pending && self.pending_pos.is_none() {
+            self.pos_release_pending = false;
+        }
+        if self.pending_pos.is_some() && (self.pos_release_pending || debounce_ready) {
+            if let Some(position) = self.pending_pos.take() {
+                self.pending_pos_at = None;
+                self.pos_release_pending = false;
+                self.config.window_x = Some(position.x);
+                self.config.window_y = Some(position.y);
+                self.config.save();
+                self.expected_pos = Some(position);
+            }
         }
     }
 
-    fn saved_position(&self, frame: &eframe::Frame) -> Option<Pos2> {
-        let x = self.config.window_x?;
-        let y = self.config.window_y?;
+    fn monitor(frame: &eframe::Frame) -> Option<(f32, f32, f32, f32)> {
         let window = frame.winit_window()?;
         let monitor = window.current_monitor()?;
         let scale = window.scale_factor() as f32;
         if scale <= 0.0 {
             return None;
         }
-        let monitor_position = monitor.position();
-        let monitor_size = monitor.size();
-        let mon_x = monitor_position.x as f32 / scale;
-        let mon_y = monitor_position.y as f32 / scale;
-        let mon_w = monitor_size.width as f32 / scale;
-        let mon_h = monitor_size.height as f32 / scale;
-        if x >= mon_x - 100.0 && x <= mon_x + mon_w - 60.0 && y >= mon_y - 40.0 && y <= mon_y + mon_h - 60.0 {
+        let pos = monitor.position();
+        let size = monitor.size();
+        Some((
+            pos.x as f32 / scale,
+            pos.y as f32 / scale,
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+        ))
+    }
+
+    fn saved_position(&self, frame: &eframe::Frame) -> Option<Pos2> {
+        let (x, y) = (self.config.window_x?, self.config.window_y?);
+        let (mx, my, mw, mh) = Self::monitor(frame)?;
+        if x >= mx - 100.0 && x <= mx + mw - 60.0 && y >= my - 40.0 && y <= my + mh - 60.0 {
             Some(egui::pos2(x, y))
         } else {
             None
@@ -398,70 +616,204 @@ impl CastApp {
     }
 
     fn default_position(&self, frame: &eframe::Frame, size: Vec2) -> Option<Pos2> {
-        let window = frame.winit_window()?;
-        let monitor = window.current_monitor()?;
-        let scale = window.scale_factor() as f32;
-        if scale <= 0.0 {
-            return None;
-        }
-        let monitor_position = monitor.position();
-        let monitor_size = monitor.size();
+        let (mx, my, mw, mh) = Self::monitor(frame)?;
         Some(egui::pos2(
-            monitor_position.x as f32 / scale
-                + (monitor_size.width as f32 / scale - size.x) / 2.0,
-            monitor_position.y as f32 / scale
-                + monitor_size.height as f32 / scale
-                - size.y
-                - 64.0,
+            mx + (mw - size.x) / 2.0,
+            my + mh - size.y - 64.0,
         ))
+    }
+
+    fn effective_proxy_active(&self) -> bool {
+        match self.config.proxy_mode {
+            ProxyMode::Off => false,
+            ProxyMode::External => !self.config.proxy.trim().is_empty(),
+            ProxyMode::Builtin => crate::ssh_tunnel::global_tunnel()
+                .connected_port()
+                .is_some(),
+        }
+    }
+
+    fn poll_tunnel(&mut self) {
+        if self.config.proxy_mode != ProxyMode::Builtin {
+            return;
+        }
+        let connected = crate::ssh_tunnel::global_tunnel()
+            .connected_port()
+            .is_some();
+        if connected && !self.tunnel_was_connected && self.config.ssh.show_exit_ip {
+            self.spawn_exit_ip_check();
+        }
+        self.tunnel_was_connected = connected;
+    }
+
+    fn spawn_exit_ip_check(&mut self) {
+        if self.probe_rx.is_some() {
+            return;
+        }
+        self.exit_ip = "проверка…".to_string();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        self.probe_rx = Some(receiver);
+        let config = self.config.clone();
+        self.runtime.spawn(async move {
+            let _ = sender.send(api::fetch_exit_ip(&config).await).await;
+        });
+    }
+
+    fn poll_probe(&mut self) {
+        let received = match self.probe_rx.as_mut() {
+            Some(receiver) => receiver.try_recv(),
+            None => return,
+        };
+        match received {
+            Ok(Ok(ip)) => {
+                self.probe_rx = None;
+                self.exit_ip = format!("внешний IP: {ip}");
+            }
+            Ok(Err(error)) => {
+                self.probe_rx = None;
+                self.exit_ip = format!("Ошибка проверки: {error}");
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.probe_rx = None;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_keygen(&mut self) {
+        let received = self
+            .keygen_rx
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some((result, path)) = received {
+            self.keygen_rx = None;
+            match result {
+                Ok(pubkey) => {
+                    self.config.ssh.identity_file = path.display().to_string();
+                    self.generated_pubkey = pubkey;
+                    self.ssh_notice.clear();
+                    self.config.save();
+                    self.saved_at = Some(Instant::now());
+                }
+                Err(error) => {
+                    self.ssh_notice = error;
+                }
+            }
+        }
+    }
+
+    fn generate_key(&mut self) {
+        if self.keygen_rx.is_some() {
+            return;
+        }
+        let Some(parent) = Config::path().parent().map(|path| path.to_path_buf()) else {
+            return;
+        };
+        let dir = parent.join("ssh");
+        let path = dir.join("id_ed25519");
+        let pub_path = dir.join("id_ed25519.pub");
+        if path.exists() {
+            self.config.ssh.identity_file = path.display().to_string();
+            self.generated_pubkey = std::fs::read_to_string(&pub_path)
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default();
+            self.ssh_notice.clear();
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.keygen_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let result = std::fs::create_dir_all(&dir)
+                .map_err(|error| error.to_string())
+                .and_then(|()| {
+                    let output = std::process::Command::new(crate::ssh_tunnel::ssh_keygen_exe())
+                        .arg("-t")
+                        .arg("ed25519")
+                        .arg("-f")
+                        .arg(&path)
+                        .arg("-N")
+                        .arg("")
+                        .arg("-C")
+                        .arg("cast-hyast")
+                        .output()
+                        .map_err(|error| format!("Не найден ssh-keygen: {error}"))?;
+                    if !output.status.success() {
+                        return Err("ssh-keygen завершился с ошибкой".to_string());
+                    }
+                    std::fs::read_to_string(&pub_path)
+                        .map(|text| text.trim().to_string())
+                        .map_err(|error| error.to_string())
+                });
+            let _ = sender.send((result, path));
+        });
     }
 
     fn is_busy(&self) -> bool {
         matches!(self.status, Status::Recording | Status::Busy(_))
     }
 
-    fn status_title(&self) -> String {
+    fn title(&self) -> &str {
         match &self.status {
-            Status::Idle => "Готов к записи".to_string(),
-            Status::Recording => "Слушаю...".to_string(),
-            Status::Busy(stage) => stage.clone(),
-            Status::Done => "Готово".to_string(),
-            Status::Error(_) => "Ошибка".to_string(),
+            Status::Idle => "Готов к записи",
+            Status::Recording => "Слушаю...",
+            Status::Busy(stage) => stage.as_str(),
+            Status::Done => "Готово",
+            Status::Error(_) => "Ошибка",
         }
     }
 
-    fn status_subtitle(&self) -> String {
+    fn subtitle(&mut self) -> &str {
         match &self.status {
-            Status::Idle => format!("{} — голосовой ввод", self.config.hotkey),
             Status::Recording => {
-                let elapsed = self
+                let secs = self
                     .started_at
-                    .map(|started| format_elapsed(started.elapsed()))
-                    .unwrap_or_else(|| "00:00".to_string());
-                match self.config.mode {
-                    RecordMode::Toggle => format!("{elapsed} — ещё раз, чтобы остановить"),
-                    RecordMode::PushToTalk => format!("{elapsed} — отпустите, чтобы остановить"),
-                }
+                    .map(|started| started.elapsed().as_secs())
+                    .unwrap_or(0);
+                self.scratch.clear();
+                let _ = write!(
+                    self.scratch,
+                    "{:02}:{:02} {}",
+                    secs / 60,
+                    secs % 60,
+                    recording_hint(self.config.mode)
+                );
+                &self.scratch
             }
-            Status::Busy(_) => "Не закрывайте активное окно".to_string(),
+            Status::Idle => {
+                self.scratch.clear();
+                let _ = write!(self.scratch, "{} — голосовой ввод", self.config.hotkey);
+                &self.scratch
+            }
+            Status::Busy(_) => "Не закрывайте активное окно",
             Status::Done => {
                 if self.notice.is_empty() {
-                    "Текст готов".to_string()
+                    "Текст готов"
                 } else {
-                    self.notice.clone()
+                    &self.notice
                 }
             }
             Status::Error(error) => {
-                let short: String = error.chars().take(90).collect();
-                if error.chars().count() > 90 {
-                    format!("{short}…")
+                if error.chars().count() > 48 {
+                    self.scratch.clear();
+                    self.scratch.extend(error.chars().take(48));
+                    self.scratch.push('…');
+                    &self.scratch
                 } else {
-                    short
+                    error.as_str()
                 }
             }
         }
     }
 
+    fn elapsed(&mut self) -> &str {
+        let secs = self
+            .started_at
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0);
+        self.scratch.clear();
+        let _ = write!(self.scratch, "{:02}:{:02}", secs / 60, secs % 60);
+        &self.scratch
+    }
     fn draw_background(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         if rect.width() < 20.0 || rect.height() < 20.0 {
@@ -480,25 +832,25 @@ impl CastApp {
             _ => 0.65,
         };
         self.bg_phase += dt * speed;
-
-        let levels = self.recorder.levels_snapshot();
-        let level_target = if matches!(self.status, Status::Recording) && !levels.is_empty() {
-            let tail = &levels[levels.len().saturating_sub(6)..];
-            let avg = tail.iter().sum::<f32>() / tail.len() as f32;
-            (avg * 1.7).clamp(0.0, 1.0)
+        let level_target = if matches!(self.status, Status::Recording) {
+            self.recorder.level()
         } else {
             0.0
         };
-        let level_k = 1.0 - (-dt * 9.0).exp();
+        let level_k = if level_target > self.current_level {
+            0.35
+        } else {
+            0.14
+        };
         self.current_level += (level_target - self.current_level) * level_k;
-
         let (target_colors, target_strength) = blob_targets(&self.status, self.current_level);
         let color_k = 1.0 - (-dt * 3.0).exp();
         for index in 0..3 {
-            self.blob_colors[index] = lerp_color(self.blob_colors[index], target_colors[index], color_k);
-            self.blob_strength[index] += (target_strength[index] - self.blob_strength[index]) * color_k;
+            self.blob_colors[index] =
+                lerp_color(self.blob_colors[index], target_colors[index], color_k);
+            self.blob_strength[index] +=
+                (target_strength[index] - self.blob_strength[index]) * color_k;
         }
-
         let flash = if matches!(self.status, Status::Done) {
             self.done_at
                 .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
@@ -506,7 +858,6 @@ impl CastApp {
         } else {
             0.0
         };
-
         let width = rect.width();
         let height = rect.height();
         let center = rect.center();
@@ -542,33 +893,28 @@ impl CastApp {
                 self.blob_colors[2],
                 self.blob_strength[2],
             ),
-            (
-                center,
-                width * 0.72,
-                Color32::from_rgb(16, 185, 129),
-                flash,
-            ),
+            (center, width * 0.72, Color32::from_rgb(16, 185, 129), flash),
         ];
-
         let step = if rect.area() > 250_000.0 { 12.0 } else { 6.0 };
-        let mut xs = Vec::new();
-        let mut x = rect.left();
-        while x < rect.right() {
-            xs.push(x);
-            x += step;
-        }
-        xs.push(rect.right());
-        let mut ys = Vec::new();
-        let mut y = rect.top();
-        while y < rect.bottom() {
-            ys.push(y);
-            y += step;
-        }
-        ys.push(rect.bottom());
-
-        let mut vertices = Vec::with_capacity(xs.len() * ys.len());
-        for &py in &ys {
-            for &px in &xs {
+        let cols = ((width / step).ceil() as usize + 1).max(2);
+        let rows = ((height / step).ceil() as usize + 1).max(2);
+        let mut mesh = egui::epaint::Mesh {
+            indices: Vec::with_capacity((cols - 1) * (rows - 1) * 6),
+            vertices: Vec::with_capacity(cols * rows),
+            texture_id: egui::TextureId::default(),
+        };
+        for row in 0..rows {
+            let py = if row == rows - 1 {
+                rect.bottom()
+            } else {
+                rect.top() + row as f32 * step
+            };
+            for col in 0..cols {
+                let px = if col == cols - 1 {
+                    rect.right()
+                } else {
+                    rect.left() + col as f32 * step
+                };
                 let point = egui::pos2(px, py);
                 let vertical = 1.0 - ((py - rect.top()) / height.max(1.0)).clamp(0.0, 1.0);
                 let mut r = 17.0 + 5.0 * vertical;
@@ -581,13 +927,16 @@ impl CastApp {
                     let dx = px - blob_center.x;
                     let dy = py - blob_center.y;
                     let d2 = (dx * dx + dy * dy) / (radius * radius).max(1.0);
+                    if d2 > 4.0 {
+                        continue;
+                    }
                     let falloff = (-3.0 * d2).exp() * strength;
                     r += color.r() as f32 * falloff;
                     g += color.g() as f32 * falloff;
                     b += color.b() as f32 * falloff;
                 }
                 let mask = rounded_mask(point, rect, 16.0);
-                vertices.push(egui::epaint::Vertex {
+                mesh.vertices.push(egui::epaint::Vertex {
                     pos: point,
                     uv: Pos2::ZERO,
                     color: Color32::from_rgba_unmultiplied(
@@ -599,25 +948,18 @@ impl CastApp {
                 });
             }
         }
-        let mut indices = Vec::with_capacity(xs.len() * ys.len() * 6);
-        let cols = xs.len();
-        for row in 0..ys.len() - 1 {
+        for row in 0..rows - 1 {
             for col in 0..cols - 1 {
                 let a = (row * cols + col) as u32;
-                let b = (row * cols + col + 1) as u32;
-                let c = ((row + 1) * cols + col) as u32;
-                let d = ((row + 1) * cols + col + 1) as u32;
-                indices.extend_from_slice(&[a, b, c, b, d, c]);
+                let b_index = a + 1;
+                let c = a + cols as u32;
+                let d = c + 1;
+                mesh.indices
+                    .extend_from_slice(&[a, b_index, c, b_index, d, c]);
             }
         }
-        let mesh = egui::epaint::Mesh {
-            indices,
-            vertices,
-            texture_id: egui::TextureId::default(),
-        };
         let painter = ui.painter().clone();
         painter.add(mesh);
-
         if let Some(noise) = &self.noise {
             let uv = Rect::from_min_size(
                 Pos2::ZERO,
@@ -637,10 +979,11 @@ impl CastApp {
                     .image(noise.id(), rect, uv, Color32::WHITE);
             }
         }
-
+        self.draw_shockwave(&painter, rect);
+        self.draw_shimmer(&painter, rect);
         painter.rect_stroke(
             rect.shrink(0.5),
-            CornerRadius::same(16),
+            CornerRadius::same(CARD_R),
             Stroke::new(1.0, Color32::from_white_alpha(16)),
             egui::epaint::StrokeKind::Inside,
         );
@@ -674,84 +1017,315 @@ impl CastApp {
             ],
             Stroke::new(1.0, Color32::from_white_alpha(20)),
         );
+        let glow_time = ui.ctx().input(|input| input.time) as f32;
+        self.draw_border_glow(&painter, rect, glow_time);
+    }
+
+    fn draw_border_glow(&mut self, painter: &egui::Painter, rect: Rect, time: f32) {
+        let (rgb, strength) = match &self.status {
+            Status::Recording => ((255u8, 105u8, 120u8), 1.0f32),
+            Status::Busy(_) => ((140u8, 150u8, 255u8), 0.85f32),
+            _ => return,
+        };
+        let center_t = (time * 0.12).rem_euclid(1.0);
+        let glow_rect = rect.shrink(0.5);
+        let samples = 140usize;
+        for (width, alpha_factor) in [(4.0f32, 0.35f32), (2.0, 1.0)] {
+            for index in 0..samples {
+                let t0 = index as f32 / samples as f32;
+                let t1 = (index + 1) as f32 / samples as f32;
+                let mid = (t0 + t1) * 0.5;
+                let mut distance = (mid - center_t).abs();
+                distance = distance.min(1.0 - distance);
+                let intensity = (1.0 - distance / 0.28).clamp(0.0, 1.0);
+                if intensity <= 0.02 {
+                    continue;
+                }
+                let alpha = (intensity * 175.0 * strength * alpha_factor).clamp(0.0, 255.0) as u8;
+                if alpha < 3 {
+                    continue;
+                }
+                painter.line_segment(
+                    [
+                        rounded_rect_point(glow_rect, 16.0, t0),
+                        rounded_rect_point(glow_rect, 16.0, t1),
+                    ],
+                    Stroke::new(
+                        width,
+                        Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn draw_shockwave(&mut self, painter: &egui::Painter, rect: Rect) {
+        let Some(started) = self.shock_started_at else {
+            return;
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed >= 0.45 {
+            self.shock_started_at = None;
+            return;
+        }
+        let progress = elapsed / 0.45;
+        let eased = 1.0 - (1.0 - progress).powi(3);
+        let origin = egui::pos2(rect.left() + 26.0, rect.top() + 30.0);
+        let max_radius = rect.width() * 0.95;
+        for (scale, alpha_factor, width) in [(1.0f32, 1.0f32, 2.0f32), (0.72, 0.6, 1.5)] {
+            let radius = (6.0 + (max_radius - 6.0) * eased) * scale;
+            let alpha = ((1.0 - progress) * 105.0 * alpha_factor) as u8;
+            if alpha < 2 {
+                continue;
+            }
+            let color = Color32::from_rgba_unmultiplied(255, 110, 125, alpha);
+            for step in 0..72usize {
+                let angle_a = step as f32 / 72.0 * std::f32::consts::TAU;
+                let angle_b = (step + 1) as f32 / 72.0 * std::f32::consts::TAU;
+                let point_a = origin + Vec2::new(angle_a.cos() * radius, angle_a.sin() * radius);
+                let point_b = origin + Vec2::new(angle_b.cos() * radius, angle_b.sin() * radius);
+                if rounded_mask(point_a, rect, 16.0) > 0.05
+                    && rounded_mask(point_b, rect, 16.0) > 0.05
+                {
+                    painter.line_segment([point_a, point_b], Stroke::new(width, color));
+                }
+            }
+        }
+    }
+
+    fn draw_shimmer(&mut self, painter: &egui::Painter, rect: Rect) {
+        let Some(started) = self.shimmer_started_at else {
+            return;
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed >= 0.7 {
+            self.shimmer_started_at = None;
+            return;
+        }
+        let progress = elapsed / 0.7;
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let center_x = rect.left() - 80.0 + (rect.width() + 160.0) * eased;
+        let fade = 1.0 - progress;
+        for index in 0..13usize {
+            let offset = -48.0 + index as f32 * 8.0;
+            let intensity = (1.0 - (offset / 48.0).abs()) * fade;
+            let alpha = (intensity * 64.0) as u8;
+            if alpha < 2 {
+                continue;
+            }
+            let top = egui::pos2(center_x + offset, rect.top());
+            let bottom = egui::pos2(center_x + offset - 36.0, rect.bottom());
+            if rounded_mask(top, rect, 16.0) > 0.05 && rounded_mask(bottom, rect, 16.0) > 0.05 {
+                painter.line_segment(
+                    [top, bottom],
+                    Stroke::new(7.0, Color32::from_rgba_unmultiplied(190, 230, 255, alpha)),
+                );
+            }
+        }
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        let background_drag = ui.interact(ui.max_rect(), egui::Id::unique("card_drag"), Sense::drag());
+        let background_drag =
+            ui.interact(ui.max_rect(), egui::Id::unique("card_drag"), Sense::drag());
         if background_drag.drag_started() {
+            self.pos_dragging = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        if background_drag.drag_stopped() {
+            self.pos_dragging = false;
+            self.pos_release_pending = true;
+        }
+        let hash = status_hash(&self.status);
+        if hash != self.status_hash {
+            self.status_hash = hash;
+            self.status_fade_at = Some(Instant::now());
+        }
+        let fade_progress = self
+            .status_fade_at
+            .map(|at| (at.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        let fade_factor = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             self.draw_dot(ui);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(self.status_title())
-                        .size(15.0)
-                        .strong()
-                        .color(Color32::from_rgb(237, 237, 237)),
-                );
-                ui.label(
-                    RichText::new(self.status_subtitle())
-                        .size(12.0)
-                        .color(Color32::from_rgb(165, 165, 175)),
-                );
-            });
+            ui.add_space(2.0);
+            let text_w = (ui.available_width() - (BTN * 4.0 + 6.0 * 12.0 + 8.0)).max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 32.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let title = self.title();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .size(14.0)
+                                .strong()
+                                .color(scaled_alpha(Color32::from_rgb(240, 240, 245), fade_factor)),
+                        )
+                        .truncate(),
+                    );
+                    let has_proxy = self.effective_proxy_active();
+                    if matches!(self.status, Status::Recording) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let elapsed = self.elapsed();
+                            ui.label(
+                                RichText::new(elapsed)
+                                    .font(FontId::monospace(11.5))
+                                    .color(scaled_alpha(Color32::from_gray(165), fade_factor)),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(recording_hint(self.config.mode))
+                                        .size(11.5)
+                                        .color(scaled_alpha(Color32::from_gray(165), fade_factor)),
+                                )
+                                .truncate(),
+                            );
+                            if has_proxy {
+                                proxy_badge(ui);
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let sub = self.subtitle();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub)
+                                        .size(11.5)
+                                        .color(scaled_alpha(Color32::from_gray(165), fade_factor)),
+                                )
+                                .truncate(),
+                            );
+                            if has_proxy {
+                                proxy_badge(ui);
+                            }
+                        });
+                    }
+                },
+            );
             ui.add_space(8.0);
-            let label = if self.show_settings {
-                "Скрыть"
-            } else {
-                "Настройки"
-            };
-            if pill_button(ui, label, PillStyle::Ghost, "settings_btn")
-                .on_hover_text("Настройки")
-                .clicked()
-            {
-                self.show_settings = !self.show_settings;
-            }
-            if pill_button(ui, "×", PillStyle::Ghost, "close_btn")
-                .on_hover_text("Свернуть в трей")
-                .clicked()
-            {
-                let context = ui.ctx().clone();
-                self.hide_window(&context);
-            }
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            self.draw_wave(ui);
-            ui.add_space(12.0);
-            match self.status.clone() {
-                Status::Idle | Status::Done => {
-                    if pill_button(ui, "Запись", PillStyle::Primary, "record_btn").clicked() {
-                        self.start_recording();
-                    }
-                }
+            match &self.status {
                 Status::Recording => {
-                    if pill_button(ui, "Отмена", PillStyle::Ghost, "cancel_btn").clicked() {
-                        self.cancel_recording();
-                    }
-                    ui.add_space(6.0);
-                    if pill_button(ui, "Стоп", PillStyle::Danger, "stop_btn").clicked() {
+                    if icon_button(
+                        ui,
+                        "record_btn",
+                        IconKind::Stop,
+                        false,
+                        Color32::from_rgb(244, 96, 120),
+                    )
+                    .on_hover_text("Стоп")
+                    .clicked()
+                    {
                         self.stop_recording();
                     }
                 }
                 Status::Busy(_) => {
-                    ui.spinner();
+                    let (_, rect) = glass_frame(
+                        ui,
+                        Vec2::new(BTN, BTN),
+                        8,
+                        "record_btn",
+                        false,
+                        12,
+                        false,
+                        true,
+                    );
+                    let time = ui.ctx().input(|input| input.time) as f32;
+                    let painter = ui.painter().clone();
+                    for offset in [-8.0f32, 0.0, 8.0] {
+                        let phase = ((time * 4.0) + offset).sin();
+                        let alpha = (120.0 + 100.0 * phase).clamp(30.0, 230.0) as u8;
+                        painter.circle_filled(
+                            rect.center() + Vec2::new(offset, 0.0),
+                            2.2,
+                            Color32::from_rgba_unmultiplied(160, 140, 255, alpha),
+                        );
+                    }
                 }
-                Status::Error(_) => {
-                    if pill_button(ui, "Настройки", PillStyle::Ghost, "retry_btn").clicked() {
-                        self.show_settings = true;
+                _ => {
+                    if icon_button(ui, "record_btn", IconKind::Mic, false, C_ICON)
+                        .on_hover_text("Запись")
+                        .clicked()
+                    {
+                        self.start_recording();
                     }
                 }
             }
+            if icon_button(
+                ui,
+                "settings_btn",
+                IconKind::Gear,
+                self.show_settings,
+                C_ICON,
+            )
+            .on_hover_text("Настройки")
+            .clicked()
+            {
+                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.refresh_mics();
+                }
+            }
+            if icon_button(
+                ui,
+                "tray_btn",
+                IconKind::TrayDown,
+                false,
+                Color32::from_rgb(200, 200, 210),
+            )
+            .on_hover_text("Свернуть в трей")
+            .clicked()
+            {
+                let context = ui.ctx().clone();
+                self.hide_window(&context);
+            }
+            if icon_button(
+                ui,
+                "close_btn",
+                IconKind::Close,
+                false,
+                Color32::from_rgb(200, 200, 210),
+            )
+            .on_hover_text("Закрыть приложение")
+            .clicked()
+            {
+                let context = ui.ctx().clone();
+                self.request_exit(&context);
+            }
         });
-        if matches!(self.status, Status::Done) && !self.last_text.is_empty() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(self.last_text.clone())
-                    .size(12.5)
-                    .color(Color32::from_rgb(205, 205, 205)),
-            );
+        ui.add_space(10.0);
+        self.draw_wave(ui);
+        if self.update_version.is_some() {
+            ui.add_space(8.0);
+            let downloading = self.update_downloading;
+            let mut clicked = false;
+            if downloading {
+                ui.horizontal(|ui| {
+                    if update_button(ui, "Скачиваю обновление...", "update_badge").clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            } else {
+                self.scratch.clear();
+                let _ = write!(
+                    self.scratch,
+                    "Обновить до v{}",
+                    self.update_version.as_deref().unwrap_or("")
+                );
+                let label = self.scratch.as_str();
+                ui.horizontal(|ui| {
+                    if update_button(ui, label, "update_badge").clicked() {
+                        clicked = true;
+                    }
+                });
+            }
+            if clicked {
+                self.start_download();
+            }
         }
         if self.show_settings {
             self.draw_settings(ui);
@@ -759,39 +1333,38 @@ impl CastApp {
     }
 
     fn draw_dot(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 32.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
         let (color, radius) = match &self.status {
-            Status::Recording => (Color32::from_rgb(244, 63, 94), 8.0 + (time * 4.0).sin() * 1.0),
-            Status::Busy(_) => (Color32::from_rgb(139, 110, 255), 8.5),
-            Status::Done => (Color32::from_rgb(16, 185, 129), 9.0),
-            Status::Error(_) => (Color32::from_rgb(244, 63, 94), 9.0),
-            Status::Idle => (Color32::from_rgb(120, 130, 160), 8.0),
+            Status::Recording => (
+                C_RED,
+                5.0 + (time * 4.0).sin() * 0.7 + self.current_level * 1.3,
+            ),
+            Status::Busy(_) => (C_BLUE, 5.0),
+            Status::Done => (C_GREEN, 5.0),
+            Status::Error(_) => (C_RED, 5.0),
+            Status::Idle => (C_DOT_IDLE, 5.0),
         };
         let painter = ui.painter();
         match &self.status {
             Status::Recording => {
-                let ring_radius = 11.0 + 2.5 * (time * 3.5).sin();
-                let alpha = (130.0 + 90.0 * (time * 3.5).sin()).clamp(30.0, 220.0) as u8;
+                let lvl = self.current_level;
+                let ring_radius = 8.5 + lvl * 4.5 + (time * 3.5).sin() * (0.8 + lvl);
+                let alpha =
+                    (95.0 + lvl * 120.0 + 25.0 * (time * 3.5).sin()).clamp(30.0, 225.0) as u8;
                 painter.circle_stroke(
                     rect.center(),
                     ring_radius,
-                    Stroke::new(
-                        1.5,
-                        Color32::from_rgba_unmultiplied(244, 63, 94, alpha),
-                    ),
+                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(244, 63, 94, alpha)),
                 );
             }
             Status::Busy(_) => {
-                let ring_radius = 11.0 + 1.5 * (time * 2.4).sin();
+                let ring_radius = 9.0 + 1.5 * (time * 2.4).sin();
                 let alpha = (90.0 + 60.0 * (time * 2.4).sin()).clamp(20.0, 160.0) as u8;
                 painter.circle_stroke(
                     rect.center(),
                     ring_radius,
-                    Stroke::new(
-                        1.5,
-                        Color32::from_rgba_unmultiplied(139, 110, 255, alpha),
-                    ),
+                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(139, 110, 255, alpha)),
                 );
             }
             _ => {}
@@ -800,45 +1373,78 @@ impl CastApp {
         if matches!(self.status, Status::Recording) {
             painter.circle_filled(
                 rect.center(),
-                3.5,
+                2.0,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 230),
             );
         }
     }
 
     fn draw_wave(&mut self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 34.0), egui::Sense::hover());
-        let levels = self.recorder.levels_snapshot();
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
-        let dt = self.frame_dt.max(0.001);
-        let smooth_k = 1.0 - (-dt * 14.0).exp();
-        let bars = 24usize;
+        let dt = self.frame_dt.clamp(0.001, 0.033);
+        let bars = 36usize;
         let spacing = rect.width() / bars as f32;
-        let bar_width = (spacing * 0.44).max(2.0);
+        let bar_width = (spacing * 0.42).max(2.0);
         let center_y = rect.center().y;
         let painter = ui.painter().clone();
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), center_y),
+                egui::pos2(rect.right(), center_y),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(18)),
+        );
         for index in 0..bars {
+            let edge_pos = (index as f32 - 17.5) / 17.5;
             let target = match &self.status {
                 Status::Recording => {
-                    let base = if levels.is_empty() {
-                        0.22 + 0.15 * (time * 3.0 + index as f32 * 0.6).sin().abs()
-                    } else {
-                        let position = ((index as f32 / 23.0) * (levels.len() - 1) as f32).round() as usize;
-                        (levels[position.min(levels.len() - 1)] * 1.9).clamp(0.0, 1.0)
-                    };
-                    base + 0.03 * (time * 9.0 + index as f32).sin()
+                    let lvl = self.current_level;
+                    let edge = edge_pos.abs();
+                    let voice = lvl * (0.30 + 0.60 * (1.0 - edge));
+                    let phase = 0.07 * (time * 3.1 - index as f32 * 0.6).sin() * edge;
+                    let idle =
+                        0.05 * (1.0 - lvl) * (0.5 + 0.5 * (time * 1.8 + index as f32 * 0.45).sin());
+                    (voice + phase + idle).clamp(0.02, 1.0)
                 }
                 Status::Busy(_) => {
                     0.30 + 0.30 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin())
                 }
-                _ => 0.10 + 0.05 * (time * 1.5 + index as f32 * 0.55).sin() + 0.02 * (time * 2.3 - index as f32).sin(),
+                _ => {
+                    0.10 + 0.05 * (time * 1.5 + index as f32 * 0.55).sin()
+                        + 0.02 * (time * 2.3 - index as f32).sin()
+                }
             };
-            let target = target.clamp(0.03, 1.0);
-            self.wave_levels[index] += (target - self.wave_levels[index]) * smooth_k;
+            let envelope = 0.45 + 0.55 * (1.0 - edge_pos * edge_pos);
+            let target = (target * envelope).clamp(0.03, 1.0);
+            let stiffness = 90.0 + edge_pos.abs() * 90.0;
+            let damping = 2.0 * (0.45 + 0.35 * edge_pos.abs()) * stiffness.sqrt();
+            if matches!(self.status, Status::Recording) {
+                let k = if target > self.wave_levels[index] {
+                    0.35
+                } else {
+                    0.14
+                };
+                self.wave_levels[index] += (target - self.wave_levels[index]) * k;
+            } else {
+                let force =
+                    (target - self.wave_levels[index]) * stiffness - self.wave_vel[index] * damping;
+                self.wave_vel[index] += force * dt;
+                self.wave_levels[index] += self.wave_vel[index] * dt;
+            }
+            if self.wave_levels[index] < 0.0 {
+                self.wave_levels[index] = 0.0;
+                self.wave_vel[index] = self.wave_vel[index].max(0.0);
+            }
+            if self.wave_levels[index] > 1.0 {
+                self.wave_levels[index] = 1.0;
+                self.wave_vel[index] = self.wave_vel[index].min(0.0);
+            }
             let level = self.wave_levels[index].clamp(0.03, 1.0);
-            let height = (3.0 + level * 27.0).min(rect.height());
+            let height = (3.0 + level * 30.0).min(rect.height());
             let x = rect.left() + spacing * index as f32 + (spacing - bar_width) / 2.0;
-            let center_factor = 1.0 - ((index as f32 - 11.5) / 11.5).abs() * 0.45;
+            let center_factor = 1.0 - edge_pos.abs() * 0.45;
             let color = match &self.status {
                 Status::Recording => lerp_color(
                     Color32::from_rgb(190, 60, 70),
@@ -846,13 +1452,16 @@ impl CastApp {
                     center_factor,
                 ),
                 Status::Busy(_) => {
-                    let shimmer = 0.55 + 0.45 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin());
-                    let base = lerp_color(
-                        Color32::from_rgb(70, 60, 190),
-                        Color32::from_rgb(80, 190, 235),
-                        center_factor,
-                    );
-                    scaled_alpha(base, shimmer)
+                    let shimmer =
+                        0.55 + 0.45 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin());
+                    scaled_alpha(
+                        lerp_color(
+                            Color32::from_rgb(70, 60, 190),
+                            Color32::from_rgb(80, 190, 235),
+                            center_factor,
+                        ),
+                        shimmer,
+                    )
                 }
                 Status::Done => lerp_color(
                     Color32::from_rgb(24, 120, 96),
@@ -868,6 +1477,18 @@ impl CastApp {
                     0.45,
                 ),
             };
+            let glow_alpha = ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
+            let glow_color =
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha);
+            let glow_height = (height + 8.0).min(rect.height());
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x - 2.0, center_y - glow_height / 2.0),
+                    egui::pos2(x + bar_width + 2.0, center_y + glow_height / 2.0),
+                ),
+                CornerRadius::same(4),
+                glow_color,
+            );
             painter.rect_filled(
                 Rect::from_min_max(
                     egui::pos2(x, center_y - height / 2.0),
@@ -878,196 +1499,372 @@ impl CastApp {
             );
         }
     }
-
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.label(
-            RichText::new("Настройки")
-                .size(15.0)
-                .strong()
-                .color(Color32::from_rgb(237, 237, 237)),
+        let (sep_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [sep_rect.left_center(), sep_rect.right_center()],
+            Stroke::new(1.0, Color32::from_white_alpha(15)),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
+        segmented_control(ui, &mut self.settings_tab);
+        ui.add_space(10.0);
         let mut changed = false;
-        egui::ScrollArea::vertical()
-            .max_height(452.0)
-            .show(ui, |ui| {
-                ui.label(section_text("Речь — Whisper"));
-                changed |= text_field(
-                    ui,
-                    "Базовый URL",
-                    &mut self.config.whisper_base_url,
-                    "https://api.groq.com/openai/v1",
-                    false,
-                );
-                changed |= text_field(
-                    ui,
-                    "API-ключ",
-                    &mut self.config.whisper_api_key,
-                    "ключ от сервиса речи",
-                    true,
-                );
-                changed |= text_field(
-                    ui,
-                    "Модель",
-                    &mut self.config.whisper_model,
-                    "whisper-large-v3-turbo",
-                    false,
-                );
-                ui.label(caption_text("Пресеты модели"));
-                ui.horizontal(|ui| {
-                    for model in ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-base"] {
-                        if ui
-                            .selectable_label(self.config.whisper_model == model, model)
-                            .clicked()
-                        {
-                            self.config.whisper_model = model.to_string();
+        egui::ScrollArea::vertical().max_height((ui.available_height() - 44.0).max(120.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        match self.settings_tab {
+            0 => {
+                section_card(ui, |ui| {
+                    changed |= glass_input(ui, "Базовый URL", &mut self.config.whisper_base_url, "https://api.groq.com/openai/v1", false, None, &mut self.field_ids[0], "whisper_url");
+                    ui.add_space(6.0);
+                    changed |= glass_input(ui, "API-ключ", &mut self.config.whisper_api_key, "ключ от сервиса речи", true, Some(&mut self.show_whisper_key), &mut self.field_ids[1], "whisper_eye");
+                    ui.add_space(6.0);
+                    changed |= glass_input(ui, "Модель", &mut self.config.whisper_model, "whisper-large-v3-turbo", false, None, &mut self.field_ids[2], "whisper_model");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (i, model) in ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-base"].iter().enumerate() {
+                            if chip_button(ui, model, self.config.whisper_model == *model, ["whisper_chip_0", "whisper_chip_1", "whisper_chip_2"][i]).clicked() {
+                                self.config.whisper_model = model.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            }
+            1 => {
+                section_card(ui, |ui| {
+                    changed |= toggle_row(ui, "Постобработка", &mut self.config.llm_enabled, "llm_toggle");
+                    ui.add_space(6.0);
+                    changed |= glass_input(ui, "Базовый URL", &mut self.config.llm_base_url, "https://api.groq.com/openai/v1", false, None, &mut self.field_ids[3], "llm_url");
+                    ui.add_space(6.0);
+                    changed |= glass_input(ui, "API-ключ", &mut self.config.llm_api_key, "пустой — ключ Whisper", true, Some(&mut self.show_llm_key), &mut self.field_ids[4], "llm_eye");
+                    ui.add_space(6.0);
+                    changed |= glass_input(ui, "Модель", &mut self.config.llm_model, "llama-3.3-70b-versatile", false, None, &mut self.field_ids[5], "llm_model");
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (i, model) in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"].iter().enumerate() {
+                            if chip_button(ui, model, self.config.llm_model == *model, ["llm_chip_0", "llm_chip_1", "llm_chip_2"][i]).clicked() {
+                                self.config.llm_model = model.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            }
+            _ => {
+                section_card(ui, |ui| {
+                    changed |= toggle_row(ui, "Автовставка", &mut self.config.auto_insert, "insert_toggle");
+                    ui.add_space(6.0);
+                    changed |= toggle_row(ui, "В трей при закрытии окна", &mut self.config.close_to_tray, "close_tray_toggle");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        row_label(ui, "Микрофон");
+                        ui.add_space(6.0);
+                        let mut mic_sel = self.mic_devices.iter().position(|name| name == &self.config.mic_device).map(|i| i + 1).unwrap_or(0);
+                        let selected: &str = if mic_sel == 0 { "Системный" } else { &self.mic_devices[mic_sel - 1] };
+                        egui::ComboBox::from_id_salt("mic_combo").selected_text(selected).width(ui.available_width().max(80.0)).truncate().show_ui(ui, |ui| {
+                            ui.selectable_value(&mut mic_sel, 0, "Системный (по умолчанию)");
+                            for (i, name) in self.mic_devices.iter().enumerate() {
+                                ui.selectable_value(&mut mic_sel, i + 1, short_name(name));
+                            }
+                        });
+                        if mic_sel != self.mic_devices.iter().position(|name| name == &self.config.mic_device).map(|i| i + 1).unwrap_or(0) {
+                            self.config.mic_device = if mic_sel == 0 { String::new() } else { self.mic_devices[mic_sel - 1].clone() };
                             changed = true;
                         }
+                    });
+                    ui.add_space(8.0);
+                    row_label(ui, "Горячая клавиша");
+                    ui.add_space(4.0);
+                    let mut picked: Option<&'static str> = None;
+                    ui.horizontal(|ui| {
+                        ui.add_space(LABEL_W + 6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (i, spec) in ["Alt+V", "Alt+Space", "Ctrl+Alt+V", "Ctrl+Space"].iter().enumerate() {
+                                if chip_button(ui, spec, self.config.hotkey == *spec, ["hotkey_chip_0", "hotkey_chip_1", "hotkey_chip_2", "hotkey_chip_3"][i]).clicked() { picked = Some(spec); }
+                            }
+                        });
+                    });
+                    if let Some(spec) = picked {
+                        if spec != self.config.hotkey {
+                            if self.watcher.as_ref().map(|watcher| watcher.is_current(spec)).unwrap_or(false) {
+                                self.config.hotkey = spec.to_string();
+                                self.hotkey_error.clear();
+                                changed = true;
+                            } else {
+                                let result = match self.watcher.as_mut() { Some(watcher) => watcher.set(spec), None => Err("Горячая клавиша недоступна".to_string()) };
+                                match result {
+                                    Ok(()) => { self.config.hotkey = spec.to_string(); self.hotkey_error.clear(); changed = true; }
+                                    Err(error) => { self.hotkey_error = error; }
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(8.0);
+                    row_label(ui, "Режим записи");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(LABEL_W + 6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (label, mode, hover, salt) in [("Переключатель", RecordMode::Toggle, "Нажал — запись, ещё раз — стоп", "mode_toggle"), ("Удерживание", RecordMode::PushToTalk, "Держите клавишу, отпустили — распознать", "mode_ptt")] {
+                                if chip_button(ui, label, self.config.mode == mode, salt).on_hover_text(hover).clicked() { self.config.mode = mode; changed = true; }
+                            }
+                        });
+                    });
+                    if !self.hotkey_error.is_empty() {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(self.hotkey_error.as_str()).size(12.0).color(Color32::from_rgb(248, 113, 113))).truncate());
+                    }
+                    if !self.tray_error.is_empty() {
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(format!("Трей: {}", self.tray_error)).size(12.0).color(Color32::from_rgb(248, 180, 113))).truncate());
                     }
                 });
-                ui.add_space(6.0);
-                ui.label(section_text("Редактор текста — LLM"));
-                changed |= ui
-                    .checkbox(&mut self.config.llm_enabled, "Умная постобработка голосового ввода")
-                    .changed();
-                changed |= text_field(
-                    ui,
-                    "Базовый URL",
-                    &mut self.config.llm_base_url,
-                    "https://api.groq.com/openai/v1",
-                    false,
-                );
-                changed |= text_field(
-                    ui,
-                    "API-ключ",
-                    &mut self.config.llm_api_key,
-                    "пустой — ключ Whisper",
-                    true,
-                );
-                changed |= text_field(
-                    ui,
-                    "Модель",
-                    &mut self.config.llm_model,
-                    "llama-3.3-70b-versatile",
-                    false,
-                );
-                ui.label(caption_text("Пресеты модели редактора"));
-                ui.horizontal(|ui| {
-                    for model in [
-                        "llama-3.3-70b-versatile",
-                        "llama-3.1-8b-instant",
-                        "openai/gpt-oss-120b",
-                    ] {
-                        if ui
-                            .selectable_label(self.config.llm_model == model, model)
-                            .clicked()
-                        {
-                            self.config.llm_model = model.to_string();
-                            changed = true;
+                ui.add_space(10.0);
+                section_card(ui, |ui| {
+                    section_caption(ui, "Сеть");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (label, mode, salt) in [("Выключен", ProxyMode::Off, "proxy_mode_off"), ("Внешний", ProxyMode::External, "proxy_mode_ext"), ("Встроенный SSH", ProxyMode::Builtin, "proxy_mode_builtin")] {
+                            if chip_button(ui, label, self.config.proxy_mode == mode, salt).clicked() {
+                                self.config.proxy_mode = mode;
+                                changed = true;
+                                if mode != ProxyMode::Builtin { crate::ssh_tunnel::global_tunnel().stop(); }
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    match self.config.proxy_mode {
+                        ProxyMode::Off => {
+                            ui.label(RichText::new("Прямое подключение без прокси").size(12.0).color(Color32::from_gray(165)));
+                        }
+                        ProxyMode::External => {
+                            changed |= glass_input(ui, "Прокси", &mut self.config.proxy, "socks5://127.0.0.1:1080 или http://127.0.0.1:8080", false, None, &mut self.field_ids[6], "proxy_field");
+                        }
+                        ProxyMode::Builtin => {
+                            let tunnel = crate::ssh_tunnel::global_tunnel();
+                            let state = tunnel.state();
+                            let (dot_color, status_text) = match &state {
+                                crate::ssh_tunnel::TunnelState::Stopped => (Color32::from_gray(130), "Не подключён".to_string()),
+                                crate::ssh_tunnel::TunnelState::Starting => (Color32::from_rgb(248, 180, 113), "Подключается…".to_string()),
+                                crate::ssh_tunnel::TunnelState::Connected { port } => (C_GREEN, format!("Подключено · 127.0.0.1:{port}")),
+                                crate::ssh_tunnel::TunnelState::Reconnecting { attempt } => (Color32::from_rgb(248, 180, 113), format!("Переподключение · попытка {attempt}")),
+                                crate::ssh_tunnel::TunnelState::Failed { message, detail: _ } => (C_RED, format!("Ошибка: {message}")),
+                            };
+                            ui.horizontal(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+                                ui.painter().circle_filled(rect.center(), 4.0, dot_color);
+                                let mut text = status_text;
+                                if matches!(state, crate::ssh_tunnel::TunnelState::Connected { .. }) && self.config.ssh.show_exit_ip && !self.exit_ip.is_empty() {
+                                    text = format!("{text} · {}", self.exit_ip);
+                                }
+                                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(Color32::from_gray(205))).truncate());
+                            });
+                            if let crate::ssh_tunnel::TunnelState::Failed { detail, .. } = &state {
+                                if !detail.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(detail.as_str()).font(FontId::monospace(10.5)).color(Color32::from_gray(165)));
+                                }
+                            }
+                            ui.add_space(6.0);
+                            let valid = !self.config.ssh.host.trim().is_empty() && !self.config.ssh.user.trim().is_empty() && !self.config.ssh.host.chars().any(|ch| ch.is_whitespace()) && !self.config.ssh.user.chars().any(|ch| ch.is_whitespace());
+                            let connected = matches!(state, crate::ssh_tunnel::TunnelState::Connected { .. });
+                            let busy = matches!(state, crate::ssh_tunnel::TunnelState::Starting | crate::ssh_tunnel::TunnelState::Reconnecting { .. });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if text_button_enabled(ui, "Подключить", "ssh_connect", valid && !busy && !connected).clicked() {
+                                    let _ = tunnel.start(&self.config.ssh);
+                                }
+                                if text_button_enabled(ui, "Отключить", "ssh_disconnect", connected || busy).clicked() {
+                                    tunnel.stop();
+                                    self.exit_ip.clear();
+                                }
+                                if text_button_enabled(ui, "Проверить", "ssh_check", connected && self.probe_rx.is_none()).clicked() {
+                                    self.spawn_exit_ip_check();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            changed |= glass_input(ui, "Хост", &mut self.config.ssh.host, "vps.example.com или IP", false, None, &mut self.field_ids[8], "ssh_host");
+                            ui.add_space(6.0);
+                            changed |= glass_input(ui, "Пользователь", &mut self.config.ssh.user, "имя пользователя на сервере", false, None, &mut self.field_ids[9], "ssh_user");
+                            ui.add_space(6.0);
+                            changed |= glass_input(ui, "Порт SSH", &mut self.ssh_port_text, "22", false, None, &mut self.field_ids[10], "ssh_port");
+                            ui.add_space(6.0);
+                            changed |= glass_input(ui, "Ключ", &mut self.config.ssh.identity_file, "Пусто — все ключи из ~/.ssh", false, None, &mut self.field_ids[11], "ssh_identity");
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                row_label(ui, "Локальный порт");
+                                ui.add_space(6.0);
+                                let mut auto_local = self.config.ssh.local_port == 0;
+                                if glass_toggle(ui, &mut auto_local, "ssh_local_auto") {
+                                    if auto_local {
+                                        self.config.ssh.local_port = 0;
+                                    } else {
+                                        self.config.ssh.local_port = 1080;
+                                        self.local_port_text = "1080".to_string();
+                                    }
+                                    changed = true;
+                                }
+                                ui.label(RichText::new("Авто").size(12.0).color(Color32::from_gray(175)));
+                            });
+                            if self.config.ssh.local_port != 0 {
+                                ui.add_space(6.0);
+                                changed |= glass_input(ui, "Порт", &mut self.local_port_text, "1024-65535", false, None, &mut self.field_ids[12], "ssh_local_port");
+                            }
+                            if let Ok(value) = self.ssh_port_text.trim().parse::<u16>() {
+                                if value != self.config.ssh.ssh_port {
+                                    self.config.ssh.ssh_port = value;
+                                    changed = true;
+                                }
+                            }
+                            if self.config.ssh.local_port != 0 {
+                                if let Ok(value) = self.local_port_text.trim().parse::<u16>() {
+                                    if (1024..=65535).contains(&value) && value != self.config.ssh.local_port {
+                                        self.config.ssh.local_port = value;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if text_button(ui, "Сгенерировать ключ", "ssh_gen_key").clicked() {
+                                    self.generate_key();
+                                    changed = true;
+                                }
+                            });
+                            if !self.generated_pubkey.is_empty() {
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(RichText::new(self.generated_pubkey.as_str()).font(FontId::monospace(10.5)).color(Color32::from_gray(180))).truncate());
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if text_button(ui, "Копировать", "ssh_pub_copy").clicked() {
+                                        let _ = platform::copy(self.generated_pubkey.as_str());
+                                    }
+                                    ui.label(RichText::new("Добавьте эту строку на сервер в ~/.ssh/authorized_keys").size(11.5).color(Color32::from_gray(165)));
+                                });
+                            }
+                            if !valid {
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(RichText::new("Заполните хост и пользователя").size(11.5).color(Color32::from_rgb(248, 113, 113))).truncate());
+                            }
+                            if !self.ssh_notice.is_empty() {
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(RichText::new(self.ssh_notice.as_str()).size(11.5).color(Color32::from_rgb(248, 113, 113))).truncate());
+                            }
+                            ui.add_space(6.0);
+                            egui::CollapsingHeader::new("Расширенные").default_open(false).show(ui, |ui| {
+                                ui.add_space(4.0);
+                                changed |= toggle_row(ui, "Автоподключение", &mut self.config.ssh.auto_connect, "ssh_auto_connect");
+                                ui.add_space(6.0);
+                                changed |= toggle_row(ui, "Переподключать", &mut self.config.ssh.reconnect, "ssh_reconnect");
+                                ui.add_space(6.0);
+                                changed |= toggle_row(ui, "Внешний IP", &mut self.config.ssh.show_exit_ip, "ssh_show_ip");
+                                if std::env::var("CASTHYAST_SSH_VERBOSE").as_deref() == Ok("1") {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new("Лог ssh:").size(11.5).strong().color(Color32::from_gray(140)));
+                                    for line in tunnel.recent_log() {
+                                        ui.add(egui::Label::new(RichText::new(line).font(FontId::monospace(10.0)).color(Color32::from_gray(165))).truncate());
+                                    }
+                                }
+                            });
                         }
                     }
                 });
-                ui.add_space(6.0);
-                ui.label(section_text("Сеть и горячая клавиша"));
-                changed |= text_field(
-                    ui,
-                    "Прокси (необязательно)",
-                    &mut self.config.proxy,
-                    "socks5://127.0.0.1:1080 или http://127.0.0.1:8080",
-                    false,
-                );
-                ui.label(caption_text("Горячая клавиша"));
-                let mut hotkey_choice = self.config.hotkey.clone();
-                ui.horizontal(|ui| {
-                    for spec in ["Alt+V", "Alt+Space", "Ctrl+Alt+V", "Ctrl+Space"] {
-                        if ui
-                            .selectable_label(hotkey_choice == spec, spec)
-                            .clicked()
-                        {
-                            hotkey_choice = spec.to_string();
+                ui.add_space(10.0);
+                section_card(ui, |ui| {
+                    section_caption(ui, "Обновления");
+                    changed |= glass_input(ui, "Репозиторий", &mut self.config.github_repo, "username/repo", false, None, &mut self.field_ids[7], "github_repo_field");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(LABEL_W + 6.0);
+                        let button_label = if self.update_downloading { "Скачиваю..." } else if self.update_version.is_some() { "Скачать обновление" } else { "Проверить обновления" };
+                        if text_button(ui, button_label, "update_check_btn").clicked() {
+                            if self.update_version.is_some() { self.start_download(); } else { self.spawn_update_check(); }
                         }
-                    }
+                        ui.add_space(6.0);
+                        let status_text = if self.update_status.is_empty() { format!("v{}", env!("CARGO_PKG_VERSION")) } else { format!("v{} · {}", env!("CARGO_PKG_VERSION"), self.update_status) };
+                        ui.add(egui::Label::new(RichText::new(status_text).size(12.0).color(Color32::from_gray(170))).truncate());
+                    });
                 });
-                if hotkey_choice != self.config.hotkey {
-                    let result = match self.watcher.as_mut() {
-                        Some(watcher) => watcher.set(&hotkey_choice),
-                        None => Err("Горячая клавиша недоступна".to_string()),
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.config.hotkey = hotkey_choice;
-                            self.hotkey_error.clear();
-                            changed = true;
-                        }
-                        Err(error) => {
-                            self.hotkey_error = error;
-                        }
-                    }
-                }
-                ui.label(caption_text("Режим записи"));
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.config.mode == RecordMode::Toggle,
-                            "Переключатель",
-                        )
-                        .on_hover_text("Нажал — запись, ещё раз — стоп")
-                        .clicked()
-                    {
-                        self.config.mode = RecordMode::Toggle;
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.config.mode == RecordMode::PushToTalk,
-                            "Удерживание",
-                        )
-                        .on_hover_text("Держите клавишу, отпустили — распознать")
-                        .clicked()
-                    {
-                        self.config.mode = RecordMode::PushToTalk;
-                        changed = true;
-                    }
-                });
-                changed |= ui
-                    .checkbox(&mut self.config.auto_insert, "Автовставка Ctrl+V в активное окно")
-                    .changed();
-                if !self.hotkey_error.is_empty() {
-                    ui.label(
-                        RichText::new(self.hotkey_error.clone())
-                            .size(12.0)
-                            .color(Color32::from_rgb(248, 113, 113)),
-                    );
-                }
-                if !self.tray_error.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Трей: {}", self.tray_error))
-                            .size(12.0)
-                            .color(Color32::from_rgb(248, 180, 113)),
-                    );
-                }
-                ui.label(
-                    RichText::new("Настройки сохраняются в config.json рядом с программой.")
-                        .size(11.0)
-                        .color(Color32::from_rgb(130, 130, 140)),
-                );
-            });
-        if pill_button(ui, "Готово", PillStyle::Primary, "done_btn").clicked() {
-            self.show_settings = false;
+            }
         }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let saved_recent = self
+                .saved_at
+                .map(|at| at.elapsed() < Duration::from_secs(2))
+                .unwrap_or(false);
+            if saved_recent {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                draw_icon(
+                    ui.painter(),
+                    rect,
+                    IconKind::Check,
+                    Color32::from_rgb(52, 199, 160),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Сохранено")
+                        .size(12.0)
+                        .color(Color32::from_rgb(120, 200, 175)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("CastHyast 0.1.0")
+                        .size(11.0)
+                        .color(Color32::from_gray(130)),
+                );
+            }
+            if self.effective_proxy_active() {
+                ui.add_space(6.0);
+                proxy_badge(ui);
+            }
+            let btn_w = text_width(ui, "Сохранить и закрыть", 12.0) + 26.0;
+            let available = ui.available_width();
+            if available > btn_w {
+                ui.add_space(available - btn_w);
+            }
+            if text_button(ui, "Сохранить и закрыть", "save_btn").clicked() {
+                self.config.save();
+                self.saved_at = Some(Instant::now());
+                self.show_settings = false;
+            }
+        });
         if changed {
             self.config.save();
+            self.saved_at = Some(Instant::now());
         }
     }
 }
 
 impl eframe::App for CastApp {
     fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        if context.input(|input| input.viewport().close_requested()) {
+            self.config.save();
+            if !self.exit_requested && self.config.close_to_tray {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_window(context);
+            }
+        }
         self.poll_hotkey(context);
+        if let Some(Err(error)) = self.recorder.poll_start() {
+            if matches!(self.status, Status::Recording) {
+                self.status = Status::Error(error);
+                self.started_at = None;
+            }
+        }
         self.poll_events(context);
         self.poll_show(context);
+        self.poll_instance_show(context);
         self.poll_tray(context);
+        self.poll_updates(context);
+        self.poll_tunnel();
+        self.poll_probe();
+        self.poll_keygen();
         if matches!(self.status, Status::Done) {
             if let Some(done_at) = self.done_at {
                 if done_at.elapsed() > Duration::from_secs(3) {
@@ -1077,7 +1874,10 @@ impl eframe::App for CastApp {
             }
         }
         self.update_tray_icon();
-        self.track_position(frame);
+        self.track_position(context, frame);
+        if matches!(self.status, Status::Recording) && !self.hidden {
+            context.request_repaint();
+        }
         if self.hidden {
             context.request_repaint_after(Duration::from_millis(80));
         }
@@ -1085,6 +1885,42 @@ impl eframe::App for CastApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
+        let ctrl_v = context.input(|input| {
+            (input.modifiers.command || (input.modifiers.ctrl && !input.modifiers.alt))
+                && input.key_pressed(egui::Key::V)
+        });
+        if ctrl_v {
+            if let Some(focused) = context.memory(|memory| memory.focused()) {
+                if let Some(index) = self
+                    .field_ids
+                    .iter()
+                    .position(|slot| *slot == Some(focused))
+                {
+                    if let Some(text) = platform::get_trimmed() {
+                        let field = match index {
+                            0 => &mut self.config.whisper_base_url,
+                            1 => &mut self.config.whisper_api_key,
+                            2 => &mut self.config.whisper_model,
+                            3 => &mut self.config.llm_base_url,
+                            4 => &mut self.config.llm_api_key,
+                            5 => &mut self.config.llm_model,
+                            6 => &mut self.config.proxy,
+                            7 => &mut self.config.github_repo,
+                            8 => &mut self.config.ssh.host,
+                            9 => &mut self.config.ssh.user,
+                            10 => &mut self.ssh_port_text,
+                            11 => &mut self.config.ssh.identity_file,
+                            _ => &mut self.local_port_text,
+                        };
+                        *field = text;
+                        let char_count = field.chars().count();
+                        reset_text_state(&context, focused, char_count);
+                        self.config.save();
+                        self.saved_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
         if context.input(|input| input.key_pressed(egui::Key::Escape)) {
             if matches!(self.status, Status::Recording) {
                 self.cancel_recording();
@@ -1098,24 +1934,28 @@ impl eframe::App for CastApp {
             settings_target,
             0.28,
         );
-        let done_target = if matches!(self.status, Status::Done)
-            && !self.last_text.is_empty()
-            && !self.show_settings
-        {
-            ((self.last_text.chars().count() / 52 + 1).min(5) * 17) as f32
+        let update_target = if self.update_version.is_some() && !self.show_settings {
+            34.0
         } else {
             0.0
         };
-        let done_extra =
-            context.animate_value_with_time(egui::Id::unique("done_extra"), done_target, 0.3);
-        let width = 440.0 + (460.0 - 440.0) * progress;
-        let height = 132.0 + (660.0 - 132.0) * progress + done_extra * (1.0 - progress);
-        let size = Vec2::new(width, height);
+        let update_extra =
+            context.animate_value_with_time(egui::Id::unique("update_extra"), update_target, 0.3);
+        let tab_target = match self.settings_tab {
+            0 => 356.0,
+            1 => 398.0,
+            _ => 738.0,
+        };
+        let tab_h = context.animate_value_with_time(egui::Id::unique("tab_h"), tab_target, 0.25);
+        let size = Vec2::new(
+            440.0 + 20.0 * progress,
+            108.0 + (tab_h - 108.0) * progress + update_extra * (1.0 - progress),
+        );
         if !self.positioned {
-            let position = self
+            if let Some(position) = self
                 .saved_position(frame)
-                .or_else(|| self.default_position(frame, size));
-            if let Some(position) = position {
+                .or_else(|| self.default_position(frame, size))
+            {
                 context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
                 self.expected_pos = Some(position);
             }
@@ -1123,20 +1963,17 @@ impl eframe::App for CastApp {
             self.window_size = size;
             self.positioned = true;
         } else {
-            let actual_size = if let Some(window) = frame.winit_window() {
+            let actual_size = frame.winit_window().and_then(|window| {
                 let scale = window.scale_factor() as f32;
-                if scale > 0.0 {
-                    let inner = window.inner_size();
-                    Some(Vec2::new(
-                        inner.width as f32 / scale,
-                        inner.height as f32 / scale,
-                    ))
-                } else {
-                    None
+                if scale <= 0.0 {
+                    return None;
                 }
-            } else {
-                None
-            };
+                let inner = window.inner_size();
+                Some(Vec2::new(
+                    inner.width as f32 / scale,
+                    inner.height as f32 / scale,
+                ))
+            });
             let size_changed = (size - self.window_size).length() > 0.6;
             let size_desync = actual_size
                 .map(|actual| (size - actual).length() > 2.0)
@@ -1148,11 +1985,13 @@ impl eframe::App for CastApp {
                             let outer_size = window.outer_size();
                             let scale = window.scale_factor() as f32;
                             if scale > 0.0 {
-                                let current_x = outer.x as f32 / scale;
-                                let current_bottom =
-                                    (outer.y as f32 + outer_size.height as f32) / scale;
-                                let position = egui::pos2(current_x, current_bottom - size.y);
-                                context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                                let position = egui::pos2(
+                                    outer.x as f32 / scale,
+                                    (outer.y as f32 + outer_size.height as f32) / scale - size.y,
+                                );
+                                context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    position,
+                                ));
                                 self.expected_pos = Some(position);
                             }
                         }
@@ -1165,9 +2004,9 @@ impl eframe::App for CastApp {
             }
         }
         let animating = (progress - settings_target).abs() > 0.002
-            || (done_extra - done_target).abs() > 0.5;
+            || (update_extra - update_target).abs() > 0.5;
         if animating {
-            self.morph_quiet_until = Instant::now() + Duration::from_millis(600);
+            self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }
         let hovered = context.input(|input| input.pointer.interact_pos().is_some());
         let done_flash = matches!(self.status, Status::Done)
@@ -1182,96 +2021,31 @@ impl eframe::App for CastApp {
         } else {
             50
         };
-        context.request_repaint_after(Duration::from_millis(repaint_ms));
+        if matches!(self.status, Status::Recording) {
+            context.request_repaint();
+        } else {
+            context.request_repaint_after(Duration::from_millis(repaint_ms));
+        }
         self.draw_background(ui);
-        let card = egui::Frame::NONE
+        egui::Frame::NONE
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(16))
-            .inner_margin(14);
-        card.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            self.draw(ui);
-        });
+            .corner_radius(CornerRadius::same(CARD_R))
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.draw(ui);
+            });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.config.save();
+        crate::ssh_tunnel::global_tunnel().shutdown();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
-}
-
-fn pill_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    style: PillStyle,
-    salt: &str,
-) -> egui::Response {
-    let context = ui.ctx().clone();
-    let font = FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-    let width = galley.size().x + 22.0;
-    let height = 26.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    let id = ui.scope_id().with(salt);
-    let hover_t = context.animate_bool_with_time(id.with("hover"), response.hovered(), 0.18);
-    let press_t =
-        context.animate_bool_with_time(id.with("press"), response.is_pointer_button_down_on(), 0.08);
-    let shifted = rect.translate(Vec2::new(0.0, press_t));
-    let (fill, text_color, glow_color) = match style {
-        PillStyle::Ghost => (
-            lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                hover_t,
-            ),
-            Color32::from_rgb(222, 222, 228),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
-        ),
-        PillStyle::Primary => (
-            lerp_color(
-                Color32::from_rgb(230, 230, 230),
-                Color32::WHITE,
-                hover_t,
-            ),
-            Color32::from_rgb(18, 18, 20),
-            Color32::from_rgba_unmultiplied(170, 185, 255, 160),
-        ),
-        PillStyle::Danger => (
-            lerp_color(
-                Color32::from_rgb(198, 38, 52),
-                Color32::from_rgb(240, 68, 84),
-                hover_t,
-            ),
-            Color32::WHITE,
-            Color32::from_rgba_unmultiplied(255, 100, 110, 160),
-        ),
-    };
-    let painter = ui.painter().clone();
-    if hover_t > 0.01 {
-        painter.rect_stroke(
-            shifted.expand(2.0),
-            CornerRadius::same(15),
-            Stroke::new(1.0, scaled_alpha(glow_color, hover_t)),
-            egui::epaint::StrokeKind::Inside,
-        );
-    }
-    painter.rect_filled(shifted, CornerRadius::same(13), fill);
-    painter.rect_stroke(
-        shifted.shrink(0.5),
-        CornerRadius::same(13),
-        Stroke::new(1.0, Color32::from_white_alpha(26)),
-        egui::epaint::StrokeKind::Inside,
-    );
-    painter.text(
-        shifted.center(),
-        Align2::CENTER_CENTER,
-        label,
-        font,
-        text_color,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn blob_targets(status: &Status, level: f32) -> ([Color32; 3], [f32; 3]) {
@@ -1282,7 +2056,7 @@ fn blob_targets(status: &Status, level: f32) -> ([Color32; 3], [f32; 3]) {
                 Color32::from_rgb(190, 110, 24),
                 Color32::from_rgb(140, 30, 80),
             ],
-            [0.55 + level * 0.85, 0.5 + level * 0.7, 0.5 + level * 0.5],
+            [0.5 + level * 1.05, 0.45 + level * 0.85, 0.45 + level * 0.6],
         ),
         Status::Busy(_) => (
             [
@@ -1319,93 +2093,41 @@ fn blob_targets(status: &Status, level: f32) -> ([Color32; 3], [f32; 3]) {
     }
 }
 
-fn make_noise(context: &egui::Context) -> TextureHandle {
-    let mut pixels = Vec::with_capacity(128 * 128 * 4);
-    let mut state: u32 = 0x2545_F491;
-    for _ in 0..128 * 128 {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let value = if state % 100 < 55 { 235 } else { 16 };
-        let alpha = (6 + (state >> 8) % 5) as u8;
-        pixels.extend_from_slice(&[value, value, value, alpha]);
+fn status_hash(status: &Status) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let tag: u8 = match status {
+        Status::Idle => 0,
+        Status::Recording => 1,
+        Status::Busy(_) => 2,
+        Status::Done => 3,
+        Status::Error(_) => 4,
+    };
+    hash ^= tag as u64;
+    hash = hash.wrapping_mul(0x100_0000_01b3);
+    let text: &str = match status {
+        Status::Busy(text) | Status::Error(text) => text.as_str(),
+        _ => "",
+    };
+    for byte in text.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    let image = egui::ColorImage::from_rgba_unmultiplied([128, 128], &pixels);
-    context.load_texture(
-        "noise",
-        image,
-        egui::TextureOptions {
-            magnification: egui::TextureFilter::Nearest,
-            minification: egui::TextureFilter::Nearest,
-            wrap_mode: egui::TextureWrapMode::Repeat,
-            mipmap_mode: None,
-        },
-    )
+    hash
 }
 
-fn rounded_mask(point: Pos2, rect: Rect, radius: f32) -> f32 {
-    let center = rect.center();
-    let half = rect.size() * 0.5 - Vec2::splat(radius);
-    let dx = (point.x - center.x).abs() - half.x;
-    let dy = (point.y - center.y).abs() - half.y;
-    let ox = dx.max(0.0);
-    let oy = dy.max(0.0);
-    let outside = (ox * ox + oy * oy).sqrt();
-    let inside = dx.max(dy).min(0.0);
-    let signed_distance = outside + inside - radius;
-    ((-signed_distance) / 3.0).clamp(0.0, 1.0)
+fn short_name(name: &str) -> String {
+    if name.chars().count() > 36 {
+        let mut shortened: String = name.chars().take(36).collect();
+        shortened.push('…');
+        shortened
+    } else {
+        name.to_string()
+    }
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t) as u8,
-    )
-}
-
-fn scaled_alpha(color: Color32, factor: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (color.a() as f32 * factor.clamp(0.0, 1.0)) as u8,
-    )
-}
-
-fn text_field(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    hint: &str,
-    password: bool,
-) -> bool {
-    ui.label(caption_text(label));
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(402.0)
-            .hint_text(hint.to_string())
-            .password(password),
-    )
-    .changed()
-}
-
-fn caption_text(text: &str) -> RichText {
-    RichText::new(text)
-        .size(12.0)
-        .color(Color32::from_rgb(165, 165, 175))
-}
-
-fn section_text(text: &str) -> RichText {
-    RichText::new(text)
-        .size(13.0)
-        .strong()
-        .color(Color32::from_rgb(215, 215, 220))
-}
-
-fn format_elapsed(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+fn recording_hint(mode: RecordMode) -> &'static str {
+    match mode {
+        RecordMode::Toggle => "— ещё раз, чтобы остановить",
+        RecordMode::PushToTalk => "— отпустите, чтобы остановить",
+    }
 }

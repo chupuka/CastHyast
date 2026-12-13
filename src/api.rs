@@ -1,4 +1,5 @@
-use crate::config::Config;
+use crate::config::{Config, ProxyMode};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -53,17 +54,68 @@ pub async fn run(config: Config, wav: Vec<u8>, events: mpsc::Sender<WorkerEvent>
     }
 }
 
+fn normalize_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks5://") {
+        return format!("socks5h://{}", &trimmed["socks5://".len()..]);
+    }
+    if lower.starts_with("socks5h://") || trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    format!("socks5h://{trimmed}")
+}
+
+fn effective_proxy(config: &Config) -> Result<Option<String>, String> {
+    match config.proxy_mode {
+        ProxyMode::Off => Ok(None),
+        ProxyMode::External => {
+            let proxy = normalize_proxy(&config.proxy);
+            Ok(if proxy.is_empty() { None } else { Some(proxy) })
+        }
+        ProxyMode::Builtin => match crate::ssh_tunnel::global_tunnel().connected_port() {
+            Some(port) => Ok(Some(format!("socks5h://127.0.0.1:{port}"))),
+            None => Err("SSH-туннель не подключён".to_string()),
+        },
+    }
+}
+
 fn build_client(config: &Config) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
-    let proxy = config.proxy.trim();
-    if !proxy.is_empty() {
-        let proxy = reqwest::Proxy::all(proxy.to_string())
-            .map_err(|e| format!("Некорректный прокси: {e}"))?;
-        builder = builder.proxy(proxy);
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent("CastHyast");
+    if let Some(proxy) = effective_proxy(config)? {
+        builder = builder
+            .proxy(reqwest::Proxy::all(proxy).map_err(|e| format!("Некорректный прокси: {e}"))?);
     }
     builder
         .build()
         .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
+}
+
+pub async fn fetch_exit_ip(config: &Config) -> Result<String, String> {
+    let client = build_client(config)?;
+    let response = client
+        .get("https://api.ipify.org")
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось выполнить проверку: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Сервер проверки вернул {}", response.status()));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("Не удалось прочитать ответ проверки: {e}"))?;
+    let ip = text.trim();
+    if ip.is_empty() || ip.len() > 64 {
+        return Err("Некорректный ответ сервера проверки".to_string());
+    }
+    Ok(ip.to_string())
 }
 
 async fn transcribe(
@@ -71,7 +123,6 @@ async fn transcribe(
     config: &Config,
     wav: Vec<u8>,
 ) -> Result<String, String> {
-    let url = endpoint(&config.whisper_base_url, "audio/transcriptions");
     let part = reqwest::multipart::Part::bytes(wav)
         .file_name("audio.wav")
         .mime_str("audio/wav")
@@ -82,7 +133,7 @@ async fn transcribe(
         .text("language", "ru")
         .text("response_format", "json");
     let response = client
-        .post(url)
+        .post(endpoint(&config.whisper_base_url, "audio/transcriptions"))
         .bearer_auth(config.whisper_api_key.trim())
         .multipart(form)
         .send()
@@ -90,8 +141,10 @@ async fn transcribe(
         .map_err(|e| format!("Запрос Whisper не выполнен: {e}"))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("Whisper вернул ошибку {status}: {}", short(&body)));
+        return Err(format!(
+            "Whisper вернул ошибку {status}: {}",
+            short(&response.text().await.unwrap_or_default())
+        ));
     }
     let value: serde_json::Value = response
         .json()
@@ -99,14 +152,13 @@ async fn transcribe(
         .map_err(|e| format!("Некорректный ответ Whisper: {e}"))?;
     Ok(value
         .get("text")
-        .and_then(|text| text.as_str())
+        .and_then(|t| t.as_str())
         .unwrap_or_default()
         .trim()
         .to_string())
 }
 
 async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result<String, String> {
-    let url = endpoint(&config.llm_base_url, "chat/completions");
     let key = if config.llm_api_key.trim().is_empty() {
         config.whisper_api_key.trim()
     } else {
@@ -121,7 +173,7 @@ async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result
         "temperature": 0.3
     });
     let response = client
-        .post(url)
+        .post(endpoint(&config.llm_base_url, "chat/completions"))
         .bearer_auth(key)
         .json(&body)
         .send()
@@ -129,8 +181,10 @@ async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result
         .map_err(|e| format!("Запрос редактора не выполнен: {e}"))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("Редактор вернул ошибку {status}: {}", short(&body)));
+        return Err(format!(
+            "Редактор вернул ошибку {status}: {}",
+            short(&response.text().await.unwrap_or_default())
+        ));
     }
     let value: serde_json::Value = response
         .json()
@@ -138,10 +192,10 @@ async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result
         .map_err(|e| format!("Некорректный ответ редактора: {e}"))?;
     let content = value
         .get("choices")
-        .and_then(|choices| choices.get(0))
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(|content| content.as_str())
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -158,4 +212,120 @@ fn endpoint(base: &str, path: &str) -> String {
 
 fn short(text: &str) -> String {
     text.chars().take(300).collect()
+}
+
+pub fn is_newer_version(remote: &str, current: &str) -> bool {
+    let (remote_parts, remote_len) = parse_version(remote);
+    let (current_parts, current_len) = parse_version(current);
+    for index in 0..remote_len.max(current_len) {
+        let remote_value = if index < remote_len {
+            remote_parts[index]
+        } else {
+            0
+        };
+        let current_value = if index < current_len {
+            current_parts[index]
+        } else {
+            0
+        };
+        if remote_value != current_value {
+            return remote_value > current_value;
+        }
+    }
+    false
+}
+
+fn parse_version(version: &str) -> ([u64; 8], usize) {
+    let mut parts = [0u64; 8];
+    let mut count = 0usize;
+    for part in version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '_'])
+    {
+        if count < 8 {
+            parts[count] = part.parse::<u64>().unwrap_or(0);
+            count += 1;
+        }
+    }
+    (parts, count)
+}
+
+pub async fn fetch_latest_release(config: &Config) -> Result<Option<(String, String)>, String> {
+    let repo = config.github_repo.trim();
+    if repo.is_empty() {
+        return Ok(None);
+    }
+    let client = build_client(config)?;
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let response = client
+        .get(&url)
+        .header("User-Agent", "CastHyast")
+        .send()
+        .await
+        .map_err(|e| format!("Запрос релиза не выполнен: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub вернул ошибку {}", response.status()));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ GitHub: {e}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|i| i.as_str())
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    if tag.is_empty() || !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let mut exe_url = None;
+    if let Some(assets) = value.get("assets").and_then(|i| i.as_array()) {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(|i| i.as_str())
+                .unwrap_or_default();
+            if name.to_ascii_lowercase().ends_with(".exe") {
+                exe_url = asset
+                    .get("browser_download_url")
+                    .and_then(|i| i.as_str())
+                    .map(|i| i.to_string());
+                break;
+            }
+        }
+    }
+    match exe_url {
+        Some(download_url) => Ok(Some((tag, download_url))),
+        None => Err("В релизе нет файла .exe".to_string()),
+    }
+}
+
+pub async fn download_release(config: &Config, url: &str) -> Result<PathBuf, String> {
+    let client = build_client(config)?;
+    let response = client
+        .get(url)
+        .header("User-Agent", "CastHyast")
+        .send()
+        .await
+        .map_err(|e| format!("Загрузка обновления не выполнена: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Сервер вернул ошибку {} при загрузке",
+            response.status()
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Не удалось скачать обновление: {e}"))?;
+    let target = std::env::temp_dir().join("cast-hyast-update.exe");
+    let write_target = target.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(&write_target, &bytes))
+        .await
+        .map_err(|e| format!("Не удалось сохранить обновление: {e}"))?
+        .map_err(|e| format!("Не удалось сохранить обновление: {e}"))?;
+    Ok(target)
 }
