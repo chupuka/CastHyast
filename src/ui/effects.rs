@@ -3,11 +3,28 @@ use egui::{CornerRadius, FontId, Stroke};
 use std::time::Instant;
 
 impl CastApp {
-    pub(crate) fn draw_background(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
+    pub(crate) fn draw_background(&mut self, ui: &mut egui::Ui, rect: Rect) {
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return;
         }
+        let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
+        let pointer = ui.ctx().input(|input| input.pointer.hover_pos());
+        let (spec_x, spec_y) = if self.pos_dragging {
+            let center = rect.center();
+            let inertia = self.backgrounds.motion.vel * 2.4;
+            (
+                (center.x - inertia.x).clamp(rect.left() + 12.0, rect.right() - 12.0),
+                (center.y - inertia.y).clamp(rect.top() + 12.0, rect.bottom() - 12.0),
+            )
+        } else if let Some(pos) = pointer.filter(|pos| rect.contains(*pos)) {
+            (
+                pos.x.clamp(rect.left() + 1.0, rect.right() - 1.0),
+                pos.y.clamp(rect.top() + 1.0, rect.bottom() - 1.0),
+            )
+        } else {
+            (rect.center().x, rect.top())
+        };
+        self.backgrounds.motion.update_spec(spec_x, spec_y, dt);
         let theme_id = theme_for_id(&self.config.theme).id;
         if theme_id == "classic" {
             self.draw_classic_background(ui, rect);
@@ -43,7 +60,7 @@ impl CastApp {
             };
             let anim_primary = self.anim_primary;
             let anim_secondary = self.anim_secondary;
-            let vel = self.backgrounds.motion.vel;
+            let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
             self.liquid.draw(
                 ui,
                 rect,
@@ -58,7 +75,9 @@ impl CastApp {
                 },
             );
         }
-        let painter = ui.painter().clone();
+        let painter = ui.painter().clone().with_clip_rect(rect);
+        let now = Instant::now();
+        self.backgrounds.motion.draw_wave(&painter, rect, now);
         self.draw_shockwave(&painter, rect);
         self.draw_shimmer(&painter, rect, ui.ctx().input(|input| input.time) as f32);
         painter.rect_stroke(
@@ -99,9 +118,8 @@ impl CastApp {
         );
         let glow_time = ui.ctx().input(|input| input.time) as f32;
         self.draw_border_glow(&painter, rect, glow_time);
-        self.backgrounds
-            .motion
-            .draw_ripple(&painter, rect, Instant::now());
+        self.backgrounds.motion.draw_specular(&painter, rect);
+        self.backgrounds.motion.draw_ripple(&painter, rect, now);
     }
 
     pub(crate) fn draw_border_glow(&mut self, painter: &egui::Painter, rect: Rect, time: f32) {

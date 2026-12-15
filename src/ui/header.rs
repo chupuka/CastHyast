@@ -258,6 +258,7 @@ impl CastApp {
             .on_hover_text("Настройки")
             .clicked()
             {
+                self.capture_expand_anchor(ui.ctx());
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
                     self.refresh_mics();

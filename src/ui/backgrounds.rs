@@ -1,6 +1,6 @@
 use super::motion::WindowMotion;
 use super::nebula::{NebulaBackground, NebulaFrame};
-use super::theme::{lerp_color, rounded_clips, rounded_mask};
+use super::theme::{draw_rounded_image, lerp_color, rounded_mask, CARD_R};
 use super::*;
 use egui::{Color32, CornerRadius, Pos2, Rect, Vec2};
 use std::time::Instant;
@@ -135,8 +135,12 @@ impl Backgrounds {
         for index in 0..24 {
             pale[index] = lerp_color(horizon.colors[index], Color32::from_rgb(205, 225, 255), 0.5);
         }
-        let painter = ui.painter().clone();
-        painter.rect_filled(rect, CornerRadius::same(16), Color32::from_rgb(13, 14, 19));
+        let painter = ui.painter().clone().with_clip_rect(rect);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(CARD_R),
+            Color32::from_rgb(13, 14, 19),
+        );
         painter.add(ribbon(
             rect,
             &horizon.smooth,
@@ -197,7 +201,7 @@ impl CastApp {
         let bands = self.wave_levels;
         let noise_id = self.liquid.noise_id();
         let level = self.current_level;
-        let vel = self.backgrounds.motion.vel;
+        let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
         let recording = matches!(self.status, Status::Recording);
         let busy = matches!(self.status, Status::Busy(_));
         self.backgrounds.draw_horizon(
@@ -237,7 +241,7 @@ impl CastApp {
             0.0
         };
         let noise_id = self.liquid.noise_id();
-        let vel = self.backgrounds.motion.vel;
+        let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
         let recording = matches!(self.status, Status::Recording);
         let busy = matches!(self.status, Status::Busy(_));
         self.backgrounds.draw_nebula(
@@ -308,15 +312,9 @@ fn ribbon(
 }
 
 pub(crate) fn draw_grain(painter: &egui::Painter, rect: Rect, noise_id: egui::TextureId) {
-    let clips = rounded_clips(rect);
     let uv = Rect::from_min_size(
         Pos2::ZERO,
         Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
     );
-    for clip in clips {
-        painter
-            .clone()
-            .with_clip_rect(clip)
-            .image(noise_id, rect, uv, Color32::WHITE);
-    }
+    draw_rounded_image(painter, noise_id, rect, uv, CARD_R as f32, Color32::WHITE);
 }

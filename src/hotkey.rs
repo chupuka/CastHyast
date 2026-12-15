@@ -1,5 +1,6 @@
 use crate::api;
 use crate::config::RecordMode;
+use crate::ui::motion::{CARD_IMPULSE_PRESS, CARD_IMPULSE_RELEASE};
 use crate::ui::{CastApp, Status};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -118,6 +119,7 @@ impl CastApp {
                 self.wave_vel = [0.0; 36];
                 self.shock_started_at = Some(Instant::now());
                 self.shimmer_started_at = None;
+                self.card_impulse.impulse(CARD_IMPULSE_PRESS);
             }
             Err(error) => {
                 self.status = Status::Error(error);
@@ -131,6 +133,7 @@ impl CastApp {
         }
         self.started_at = None;
         self.status = Status::Busy("Распознаю...".to_string());
+        self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
         let (sender, receiver) = tokio::sync::mpsc::channel(16);
         self.events = Some(receiver);
         if self.recorder.stop(self.config.clone(), sender).is_err() {
@@ -193,13 +196,17 @@ impl CastApp {
                     active = false;
                     if self.show_settings {
                         self.notice = match crate::hotkey::copy(&text) {
-                            Ok(()) => "Скопировано в буфер обмена".to_string(),
+                            Ok(()) => {
+                                self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
+                                "Скопировано в буфер обмена".to_string()
+                            }
                             Err(error) => error,
                         };
                     } else if self.woke_for_recording {
                         self.woke_for_recording = false;
                         match crate::hotkey::copy(&text) {
                             Ok(()) => {
+                                self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
                                 self.hide_window(context);
                                 let auto_insert = self.config.auto_insert;
                                 let (sender, rx) = mpsc::channel::<()>();
@@ -232,6 +239,7 @@ impl CastApp {
                         });
                         self.notice = match &result {
                             Ok(()) => {
+                                self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
                                 if self.config.auto_insert {
                                     "Вставлено в активное окно".to_string()
                                 } else {

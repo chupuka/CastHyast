@@ -67,6 +67,7 @@ impl CastApp {
                     ui.add_space(available - btn_w);
                 }
                 if text_button(ui, "Сохранить и закрыть", "save_btn").clicked() {
+                    self.capture_expand_anchor(ui.ctx());
                     self.config.save();
                     self.saved_at = Some(Instant::now());
                     self.show_settings = false;

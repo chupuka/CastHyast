@@ -121,6 +121,141 @@ fn signal_existing_instance() {
     }
 }
 
+#[cfg(windows)]
+static ORIGINAL_WNDPROC: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(windows)]
+unsafe extern "system" fn card_wnd_proc(
+    hwnd: win32::Handle,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match msg {
+        0x0083 => {
+            if wparam != 0 {
+                return 0;
+            }
+        }
+        0x0084 => return 1,
+        0x0086 => return 1,
+        _ => {}
+    }
+    let original = ORIGINAL_WNDPROC.load(std::sync::atomic::Ordering::SeqCst);
+    if original.is_null() {
+        return 0;
+    }
+    win32::CallWindowProcW(original, hwnd, msg, wparam, lparam)
+}
+
+#[cfg(windows)]
+pub static MAIN_WINDOW_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+pub(crate) fn set_window_pos_sync(
+    position: egui::Pos2,
+    size: egui::Vec2,
+    pixels_per_point: f32,
+) -> bool {
+    let hwnd = MAIN_WINDOW_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd == 0 || pixels_per_point <= 0.0 {
+        return false;
+    }
+    unsafe {
+        let _ = win32::SetWindowPos(
+            hwnd as win32::Handle,
+            std::ptr::null_mut(),
+            (position.x * pixels_per_point).round() as i32,
+            (position.y * pixels_per_point).round() as i32,
+            (size.x * pixels_per_point).round() as i32,
+            (size.y * pixels_per_point).round() as i32,
+            0x0014,
+        );
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_window_pos_sync(
+    _position: egui::Pos2,
+    _size: egui::Vec2,
+    _pixels_per_point: f32,
+) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn disable_dwm_window_frame(window: win32::Handle) {
+    MAIN_WINDOW_HWND.store(window as usize, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let mut style = win32::GetWindowLongPtrW(window, -16) as u32;
+        style &= !0x00cf_0000u32;
+        style |= 0x8000_0000u32 | 0x1000_0000u32;
+        let _ = win32::SetWindowLongPtrW(window, -16, style as isize);
+        let mut ex_style = win32::GetWindowLongPtrW(window, -20) as u32;
+        ex_style &= !0x0000_0321u32;
+        ex_style |= 0x0008_0080u32;
+        let _ = win32::SetWindowLongPtrW(window, -20, ex_style as isize);
+        let transitions: u32 = 1;
+        let _ = win32::DwmSetWindowAttribute(
+            window,
+            3,
+            &transitions as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let policy: i32 = 1;
+        let _ = win32::DwmSetWindowAttribute(
+            window,
+            2,
+            &policy as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let border: u32 = 0xffff_fffe;
+        let _ = win32::DwmSetWindowAttribute(
+            window,
+            34,
+            &border as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corners: i32 = 1;
+        let _ = win32::DwmSetWindowAttribute(
+            window,
+            33,
+            &corners as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let replacement: win32::WndProc = card_wnd_proc;
+        let previous = win32::SetWindowLongPtrW(window, -4, replacement as isize);
+        if previous != 0 {
+            ORIGINAL_WNDPROC.store(
+                previous as *mut std::ffi::c_void,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+        let _ = win32::SetWindowPos(window, std::ptr::null_mut(), 0, 0, 0, 0, 0x0027);
+    }
+}
+
+#[cfg(windows)]
+fn spawn_disable_dwm_window_frame() {
+    std::thread::spawn(|| {
+        for _ in 0..100 {
+            let title = wide("CastHyast");
+            let window = unsafe { win32::FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !window.is_null() {
+                disable_dwm_window_frame(window);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_disable_dwm_window_frame() {}
+
 #[cfg(not(windows))]
 fn signal_existing_instance() {}
 
@@ -169,7 +304,34 @@ mod win32 {
 
     pub type Handle = *mut c_void;
 
+    pub type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+    #[link(name = "dwmapi")]
     extern "system" {
+        pub fn DwmSetWindowAttribute(
+            hwnd: Handle,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+        pub fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;
+        pub fn SetWindowLongPtrW(hwnd: Handle, index: i32, value: isize) -> isize;
+        pub fn SetWindowPos(
+            hwnd: Handle,
+            insert_after: Handle,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        pub fn CallWindowProcW(
+            previous: *mut c_void,
+            hwnd: Handle,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
         pub fn CreateMutexW(
             attributes: *const c_void,
             initial_owner: i32,
@@ -236,6 +398,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
     start_show_pipe_server();
+    spawn_disable_dwm_window_frame();
     if let Ok(exe_path) = std::env::current_exe() {
         let _ = std::fs::remove_file(format!("{}.old", exe_path.display()));
     }
@@ -245,8 +408,12 @@ fn main() -> eframe::Result<()> {
         .with_always_on_top()
         .with_resizable(false)
         .with_transparent(true)
+        .with_has_shadow(false)
         .with_active(false)
-        .with_inner_size(egui::vec2(440.0, 108.0));
+        .with_inner_size(egui::vec2(
+            440.0 + ui::theme::CARD_MARGIN * 2.0,
+            108.0 + ui::theme::CARD_MARGIN * 2.0,
+        ));
     let saved = config::AppConfig::load();
     if let (Some(x), Some(y)) = (saved.window_x, saved.window_y) {
         if x >= -100.0 && y >= -50.0 {

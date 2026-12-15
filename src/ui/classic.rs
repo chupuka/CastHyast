@@ -4,8 +4,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use std::time::Instant;
 
 impl CastApp {
-    pub(crate) fn draw_classic_background(&mut self, ui: &mut egui::Ui, _rect: Rect) {
-        let rect = ui.max_rect();
+    pub(crate) fn draw_classic_background(&mut self, ui: &mut egui::Ui, rect: Rect) {
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return;
         }
@@ -52,7 +51,7 @@ impl CastApp {
         let height = rect.height();
         let center = rect.center();
         let t = self.bg_phase;
-        let slosh = self.backgrounds.motion.vel * 1.6;
+        let slosh = (self.backgrounds.motion.vel + self.backgrounds.motion.slosh) * 1.6;
         let blobs: [(Pos2, f32, Color32, f32); 4] = [
             (
                 center
@@ -102,6 +101,7 @@ impl CastApp {
             vertices: Vec::with_capacity(cols * rows),
             texture_id: egui::TextureId::default(),
         };
+        let mut inside = Vec::with_capacity(cols * rows);
         for row in 0..rows {
             let py = if row == rows - 1 {
                 rect.bottom()
@@ -134,7 +134,7 @@ impl CastApp {
                     g += color.g() as f32 * falloff;
                     b += color.b() as f32 * falloff;
                 }
-                let mask = rounded_mask(point, rect, 16.0);
+                inside.push(rounded_contains(point, rect, CARD_R as f32));
                 mesh.vertices.push(egui::epaint::Vertex {
                     pos: point,
                     uv: Pos2::ZERO,
@@ -142,43 +142,40 @@ impl CastApp {
                         r.clamp(0.0, 255.0) as u8,
                         g.clamp(0.0, 255.0) as u8,
                         b.clamp(0.0, 255.0) as u8,
-                        (255.0 * mask) as u8,
+                        255,
                     ),
                 });
             }
         }
         for row in 0..rows - 1 {
             for col in 0..cols - 1 {
-                let a = (row * cols + col) as u32;
+                let a = row * cols + col;
                 let b_index = a + 1;
-                let c = a + cols as u32;
+                let c = a + cols;
                 let d = c + 1;
-                mesh.indices
-                    .extend_from_slice(&[a, b_index, c, b_index, d, c]);
+                if inside[a] && inside[b_index] && inside[c] && inside[d] {
+                    let a = a as u32;
+                    let b_index = b_index as u32;
+                    let c = c as u32;
+                    let d = d as u32;
+                    mesh.indices
+                        .extend_from_slice(&[a, b_index, c, b_index, d, c]);
+                }
             }
         }
-        let painter = ui.painter().clone();
+        let painter = ui.painter().clone().with_clip_rect(rect);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(CARD_R),
+            Color32::from_rgb(17, 17, 19),
+        );
         painter.add(mesh);
         let noise_id = self.liquid.noise_id();
-        {
-            let uv = Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
-            );
-            let clips = [
-                rect.shrink(16.0),
-                Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 16.0)),
-                Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 16.0), rect.max),
-                Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 16.0, rect.max.y)),
-                Rect::from_min_max(egui::pos2(rect.max.x - 16.0, rect.min.y), rect.max),
-            ];
-            for clip in clips {
-                painter
-                    .clone()
-                    .with_clip_rect(clip)
-                    .image(noise_id, rect, uv, Color32::WHITE);
-            }
-        }
+        let uv = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
+        );
+        draw_rounded_image(&painter, noise_id, rect, uv, CARD_R as f32, Color32::WHITE);
     }
 
     pub(crate) fn draw_wave_classic(&mut self, ui: &mut egui::Ui) {

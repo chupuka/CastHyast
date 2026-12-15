@@ -1,5 +1,5 @@
 use super::backgrounds::draw_grain;
-use super::theme::{lerp_color, rounded_clips, smooth01};
+use super::theme::{draw_rounded_image, lerp_color, smooth01, CARD_R};
 use egui::{Color32, Pos2, Rect, TextureHandle, Vec2};
 use std::time::{Duration, Instant};
 
@@ -91,16 +91,16 @@ impl NebulaBackground {
             self.texture.set(image, egui::TextureOptions::LINEAR);
             self.last_set = Some(now);
         }
-        let painter = ui.painter().clone();
+        let painter = ui.painter().clone().with_clip_rect(rect);
         let full_uv = Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 1.0));
-        for clip in rounded_clips(rect) {
-            painter.clone().with_clip_rect(clip).image(
-                self.texture.id(),
-                rect,
-                full_uv,
-                Color32::WHITE,
-            );
-        }
+        draw_rounded_image(
+            &painter,
+            self.texture.id(),
+            rect,
+            full_uv,
+            CARD_R as f32,
+            Color32::WHITE,
+        );
         draw_grain(&painter, rect, noise_id);
     }
 

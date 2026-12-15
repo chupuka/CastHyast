@@ -106,6 +106,9 @@ impl CastApp {
             }
             Some(TrayAction::Settings) => {
                 self.show_window(context);
+                if !self.show_settings {
+                    self.capture_expand_anchor(context);
+                }
                 self.show_settings = true;
                 self.refresh_mics();
             }

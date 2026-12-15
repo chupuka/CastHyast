@@ -2,7 +2,8 @@ use crate::api;
 use crate::audio::{list_input_devices, Recorder};
 use crate::config::{AppConfig, ProxyMode};
 use crate::ui::backgrounds::Backgrounds;
-use crate::ui::theme::{theme_for_id, LiquidBackground};
+use crate::ui::spring::Spring;
+use crate::ui::theme::{theme_for_id, LiquidBackground, CARD_MARGIN};
 use crate::ui::Status;
 use crate::updater::UpdateEvent;
 use egui::{Color32, CornerRadius, Pos2, Stroke, Vec2};
@@ -52,7 +53,16 @@ pub struct CastApp {
     pub(crate) pending_pos_at: Option<Instant>,
     pub(crate) pos_dragging: bool,
     pub(crate) pos_release_pending: bool,
+    pub(crate) drag_anchor: Option<Pos2>,
+    pub(crate) drag_last_pos: Option<Pos2>,
+    pub(crate) drag_last_at: Option<Instant>,
+    pub(crate) drag_velocity: Vec2,
+    pub(crate) drag_overstretched: bool,
     pub(crate) morph_quiet_until: Option<Instant>,
+    pub(crate) expand_up: bool,
+    pub(crate) anchor_top: f32,
+    pub(crate) anchor_bottom: f32,
+    pub(crate) anchor_ready: bool,
     pub(crate) settings_tab: u8,
     pub(crate) show_whisper_key: bool,
     pub(crate) show_llm_key: bool,
@@ -79,12 +89,13 @@ pub struct CastApp {
     pub(crate) tunnel_was_connected: bool,
     pub(crate) ssh_port_text: String,
     pub(crate) local_port_text: String,
+    pub(crate) card_impulse: Spring,
 }
 
 impl CastApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(17, 17, 19);
+        visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = Color32::from_rgb(17, 17, 19);
         visuals.extreme_bg_color = Color32::from_rgb(30, 30, 30);
         visuals.override_text_color = Some(Color32::from_rgb(237, 237, 237));
@@ -125,7 +136,7 @@ impl CastApp {
             notice: String::new(),
             events: None,
             positioned: false,
-            window_size: Vec2::new(440.0, 108.0),
+            window_size: Vec2::new(440.0 + CARD_MARGIN * 2.0, 108.0 + CARD_MARGIN * 2.0),
             tray,
             tray_error,
             tray_category: 0,
@@ -159,7 +170,16 @@ impl CastApp {
             pending_pos_at: None,
             pos_dragging: false,
             pos_release_pending: false,
+            drag_anchor: None,
+            drag_last_pos: None,
+            drag_last_at: None,
+            drag_velocity: Vec2::ZERO,
+            drag_overstretched: false,
             morph_quiet_until: None,
+            expand_up: false,
+            anchor_top: 0.0,
+            anchor_bottom: 0.0,
+            anchor_ready: false,
             settings_tab: 0,
             show_whisper_key: false,
             show_llm_key: false,
@@ -186,6 +206,7 @@ impl CastApp {
             tunnel_was_connected: false,
             ssh_port_text,
             local_port_text,
+            card_impulse: Spring::new(0.0),
         };
         if app.config.proxy_mode == ProxyMode::Builtin && app.config.ssh.auto_connect {
             let _ = crate::net::global_tunnel().start(&app.config.ssh);
@@ -194,6 +215,23 @@ impl CastApp {
             app.spawn_update_check();
         }
         app
+    }
+
+    pub(crate) fn capture_expand_anchor(&mut self, context: &egui::Context) {
+        let current = context
+            .input(|input| input.viewport().outer_rect)
+            .map(|rect| rect.min)
+            .or(self.expected_pos)
+            .or(self.last_polled_pos);
+        let Some(current) = current else { return };
+        let monitor_h = context
+            .input(|input| input.viewport().monitor_size)
+            .map(|monitor| monitor.y)
+            .unwrap_or(768.0);
+        self.anchor_top = current.y;
+        self.anchor_bottom = current.y + self.window_size.y;
+        self.expand_up = current.y + self.window_size.y * 0.5 > monitor_h * 0.5;
+        self.anchor_ready = true;
     }
 
     pub(crate) fn show_window(&mut self, context: &egui::Context) {
@@ -238,6 +276,8 @@ impl CastApp {
         {
             self.show_rx = None;
             self.show_window(context);
+            self.card_impulse
+                .impulse(crate::ui::motion::CARD_IMPULSE_RELEASE);
         }
     }
 
