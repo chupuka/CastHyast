@@ -1,6 +1,7 @@
 use crate::api;
 use crate::audio::{list_input_devices, Recorder};
 use crate::config::{AppConfig, ProxyMode};
+use crate::ui::backgrounds::Backgrounds;
 use crate::ui::theme::{theme_for_id, LiquidBackground};
 use crate::ui::Status;
 use crate::updater::UpdateEvent;
@@ -31,6 +32,7 @@ pub struct CastApp {
     pub(crate) show_rx: Option<mpsc::Receiver<()>>,
     pub(crate) instance_rx: Option<mpsc::Receiver<()>>,
     pub(crate) liquid: LiquidBackground,
+    pub(crate) backgrounds: Backgrounds,
     pub(crate) anim_primary: Color32,
     pub(crate) anim_secondary: Color32,
     pub(crate) anim_eq: Color32,
@@ -133,6 +135,7 @@ impl CastApp {
             show_rx: None,
             instance_rx: crate::take_show_receiver(),
             liquid: LiquidBackground::new(&creation.egui_ctx),
+            backgrounds: Backgrounds::new(&creation.egui_ctx),
             anim_primary: initial_theme.primary,
             anim_secondary: initial_theme.secondary,
             anim_eq: initial_theme.eq,

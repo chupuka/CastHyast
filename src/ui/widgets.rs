@@ -320,7 +320,7 @@ pub fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f3
 }
 
 pub fn theme_chip(ui: &mut egui::Ui, theme: &ThemeDef, active: bool) -> egui::Response {
-    let width = text_width(ui, theme.name, 11.0) + 34.0;
+    let width = text_width(ui, theme.name, 11.0) + 28.0;
     let (response, rect) = glass_frame(
         ui,
         Vec2::new(width, 22.0),
@@ -340,7 +340,7 @@ pub fn theme_chip(ui: &mut egui::Ui, theme: &ThemeDef, active: bool) -> egui::Re
         Color32::from_white_alpha(130),
     );
     painter.text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
+        egui::pos2(rect.left() + 21.0, rect.center().y),
         Align2::LEFT_CENTER,
         theme.name,
         FontId::proportional(11.0),

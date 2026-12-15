@@ -1,8 +1,10 @@
+pub mod backgrounds;
 pub mod classic;
 pub mod effects;
 pub mod header;
 pub mod icons;
 pub mod input;
+pub mod nebula;
 pub mod settings;
 pub mod settings_llm;
 pub mod settings_network;

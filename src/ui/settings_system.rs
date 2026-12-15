@@ -18,9 +18,8 @@ impl CastApp {
                 ui.set_max_width(ui.available_width());
                 row_label(ui, "Тема");
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     for theme in THEMES {
                         if theme_chip(ui, &theme, self.config.theme == theme.id).clicked() {
                             self.config.theme = theme.id.to_string();

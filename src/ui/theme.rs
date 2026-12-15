@@ -24,7 +24,7 @@ pub struct ThemeDef {
     pub eq: Color32,
 }
 
-pub const THEMES: [ThemeDef; 2] = [
+pub const THEMES: [ThemeDef; 4] = [
     ThemeDef {
         id: "classic",
         name: "Классика",
@@ -38,6 +38,20 @@ pub const THEMES: [ThemeDef; 2] = [
         primary: Color32::from_rgb(124, 158, 255),
         secondary: Color32::from_rgb(79, 70, 229),
         eq: Color32::from_rgb(165, 180, 252),
+    },
+    ThemeDef {
+        id: "horizon",
+        name: "Горизонт",
+        primary: Color32::from_rgb(34, 211, 238),
+        secondary: Color32::from_rgb(99, 102, 241),
+        eq: Color32::from_rgb(125, 211, 252),
+    },
+    ThemeDef {
+        id: "nebula",
+        name: "Туманность",
+        primary: Color32::from_rgb(79, 70, 229),
+        secondary: Color32::from_rgb(14, 165, 233),
+        eq: Color32::from_rgb(244, 114, 182),
     },
 ];
 
@@ -215,12 +229,12 @@ impl LiquidBackground {
     }
 }
 
-fn smooth01(value: f32) -> f32 {
+pub(crate) fn smooth01(value: f32) -> f32 {
     let value = value.clamp(0.0, 1.0);
     value * value * (3.0 - 2.0 * value)
 }
 
-fn rounded_clips(rect: Rect) -> [Rect; 5] {
+pub(crate) fn rounded_clips(rect: Rect) -> [Rect; 5] {
     [
         rect.shrink(16.0),
         Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 16.0)),

@@ -8,8 +8,13 @@ impl CastApp {
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return;
         }
-        if theme_for_id(&self.config.theme).id == "classic" {
+        let theme_id = theme_for_id(&self.config.theme).id;
+        if theme_id == "classic" {
             self.draw_classic_background(ui, rect);
+        } else if theme_id == "horizon" {
+            self.draw_horizon_background(ui, rect);
+        } else if theme_id == "nebula" {
+            self.draw_nebula_background(ui, rect);
         } else {
             let now = Instant::now();
             let dt = self
