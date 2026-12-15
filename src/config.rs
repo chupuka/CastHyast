@@ -60,8 +60,8 @@ fn d_hk() -> String {
 fn d_true() -> bool {
     true
 }
-fn d_theme() -> String {
-    "indigo".to_string()
+fn d_anim() -> String {
+    "liquid".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,8 +89,8 @@ pub struct Config {
     pub ssh: SshTunnelConfig,
     #[serde(default)]
     pub github_repo: String,
-    #[serde(default = "d_theme")]
-    pub theme: String,
+    #[serde(default = "d_anim")]
+    pub anim_mode: String,
     #[serde(default = "d_hk")]
     pub hotkey: String,
     #[serde(default)]
@@ -121,7 +121,7 @@ impl Default for Config {
             proxy_mode: ProxyMode::Off,
             ssh: SshTunnelConfig::default(),
             github_repo: String::new(),
-            theme: d_theme(),
+            anim_mode: d_anim(),
             hotkey: d_hk(),
             mode: RecordMode::Toggle,
             auto_insert: true,
