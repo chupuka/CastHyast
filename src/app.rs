@@ -836,16 +836,7 @@ impl CastApp {
                     &self.notice
                 }
             }
-            Status::Error(error) => {
-                if error.chars().count() > 48 {
-                    self.scratch.clear();
-                    self.scratch.extend(error.chars().take(48));
-                    self.scratch.push('…');
-                    &self.scratch
-                } else {
-                    error.as_str()
-                }
-            }
+            Status::Error(_) => "",
         }
     }
 
@@ -1412,6 +1403,7 @@ impl CastApp {
         });
         ui.add_space(10.0);
         self.draw_wave(ui);
+        self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
         if self.update_version.is_some() {
             ui.add_space(8.0);
@@ -1506,6 +1498,35 @@ impl CastApp {
             FontId::proportional(11.0),
             Color32::from_rgba_unmultiplied(110, 243, 205, (255.0 * fade) as u8),
         );
+    }
+
+    fn draw_error_plaquette(&mut self, ui: &mut egui::Ui) {
+        let Status::Error(error) = &self.status else {
+            return;
+        };
+        let error = error.clone();
+        ui.add_space(6.0);
+        let width = ui.available_width();
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(239, 68, 68, 65),
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.set_width((width - 16.0).max(10.0));
+                ui.set_max_width((width - 16.0).max(10.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(error.as_str())
+                            .size(11.5)
+                            .color(Color32::from_rgb(252, 165, 165)),
+                    )
+                    .wrap(),
+                );
+            });
     }
 
     fn draw_dot(&self, ui: &mut egui::Ui) {
@@ -2307,6 +2328,20 @@ impl eframe::App for CastApp {
         };
         let update_extra =
             context.animate_value_with_time(egui::Id::unique("update_extra"), update_target, 0.3);
+        let error_target = if !self.show_settings {
+            match &self.status {
+                Status::Error(error) => {
+                    let chars = error.chars().count() as f32;
+                    let lines = (chars / 62.0).ceil().max(1.0);
+                    22.0 + lines * 14.0
+                }
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let error_extra =
+            context.animate_value_with_time(egui::Id::unique("error_extra"), error_target, 0.3);
         let tab_target = match self.settings_tab {
             0 => 362.0,
             1 => 404.0,
@@ -2330,7 +2365,10 @@ impl eframe::App for CastApp {
             || self.anim_eq != theme_def.eq;
         let size = Vec2::new(
             440.0 + 20.0 * progress,
-            108.0 + (tab_h - 108.0) * progress + update_extra * (1.0 - progress),
+            108.0
+                + (tab_h - 108.0) * progress
+                + update_extra * (1.0 - progress)
+                + error_extra * (1.0 - progress),
         );
         if !self.positioned {
             if let Some(position) = self
@@ -2386,7 +2424,8 @@ impl eframe::App for CastApp {
         }
         let animating = (progress - settings_target).abs() > 0.002
             || (update_extra - update_target).abs() > 0.5
-            || theme_animating;
+            || theme_animating
+            || (error_extra - error_target).abs() > 0.5;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }

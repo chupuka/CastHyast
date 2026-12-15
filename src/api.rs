@@ -207,7 +207,20 @@ async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result
 }
 
 fn endpoint(base: &str, path: &str) -> String {
-    format!("{}/{}", base.trim().trim_end_matches('/'), path)
+    let mut base = base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        base = "https://api.groq.com/openai/v1".to_string();
+    }
+    let suffix = format!("/{path}");
+    if base.ends_with(&suffix) {
+        return base;
+    }
+    if base == "https://api.groq.com" {
+        base = format!("{base}/openai/v1");
+    } else if !base.ends_with("/v1") {
+        base = format!("{base}/v1");
+    }
+    format!("{base}{suffix}")
 }
 
 fn short(text: &str) -> String {
