@@ -66,7 +66,7 @@ fn d_theme() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Config {
+pub struct AppConfig {
     #[serde(default = "d_url")]
     pub whisper_base_url: String,
     #[serde(default)]
@@ -107,7 +107,7 @@ pub struct Config {
     pub window_y: Option<f32>,
 }
 
-impl Default for Config {
+impl Default for AppConfig {
     fn default() -> Self {
         Self {
             whisper_base_url: d_url(),
@@ -133,7 +133,7 @@ impl Default for Config {
     }
 }
 
-impl Config {
+impl AppConfig {
     pub fn load() -> Self {
         let path = Self::path();
         let legacy = Self::legacy_path();

@@ -1,0 +1,343 @@
+use crate::api;
+use crate::audio::{list_input_devices, Recorder};
+use crate::config::{AppConfig, ProxyMode};
+use crate::ui::theme::{theme_for_id, LiquidBackground};
+use crate::ui::Status;
+use crate::updater::UpdateEvent;
+use egui::{Color32, CornerRadius, Pos2, Stroke, Vec2};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub struct CastApp {
+    pub(crate) config: AppConfig,
+    pub(crate) watcher: Option<crate::hotkey::Watcher>,
+    pub(crate) hotkey_error: String,
+    pub(crate) recorder: Recorder,
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) status: Status,
+    pub(crate) show_settings: bool,
+    pub(crate) started_at: Option<Instant>,
+    pub(crate) done_at: Option<Instant>,
+    pub(crate) notice: String,
+    pub(crate) events: Option<tokio::sync::mpsc::Receiver<api::WorkerEvent>>,
+    pub(crate) positioned: bool,
+    pub(crate) window_size: Vec2,
+    pub(crate) tray: Option<crate::tray::Tray>,
+    pub(crate) tray_error: String,
+    pub(crate) tray_category: u8,
+    pub(crate) hidden: bool,
+    pub(crate) exit_requested: bool,
+    pub(crate) woke_for_recording: bool,
+    pub(crate) show_rx: Option<mpsc::Receiver<()>>,
+    pub(crate) instance_rx: Option<mpsc::Receiver<()>>,
+    pub(crate) liquid: LiquidBackground,
+    pub(crate) anim_primary: Color32,
+    pub(crate) anim_secondary: Color32,
+    pub(crate) anim_eq: Color32,
+    pub(crate) wave_levels: [f32; 36],
+    pub(crate) wave_vel: [f32; 36],
+    pub(crate) shock_started_at: Option<Instant>,
+    pub(crate) shimmer_started_at: Option<Instant>,
+    pub(crate) current_level: f32,
+    pub(crate) frame_dt: f32,
+    pub(crate) last_frame: Option<Instant>,
+    pub(crate) bg_phase: f32,
+    pub(crate) blob_colors: [Color32; 3],
+    pub(crate) blob_strength: [f32; 3],
+    pub(crate) last_polled_pos: Option<Pos2>,
+    pub(crate) expected_pos: Option<Pos2>,
+    pub(crate) pending_pos: Option<Pos2>,
+    pub(crate) pending_pos_at: Option<Instant>,
+    pub(crate) pos_dragging: bool,
+    pub(crate) pos_release_pending: bool,
+    pub(crate) morph_quiet_until: Option<Instant>,
+    pub(crate) settings_tab: u8,
+    pub(crate) show_whisper_key: bool,
+    pub(crate) show_llm_key: bool,
+    pub(crate) saved_at: Option<Instant>,
+    pub(crate) update_rx: Option<tokio::sync::mpsc::Receiver<UpdateEvent>>,
+    pub(crate) update_version: Option<String>,
+    pub(crate) update_url: Option<String>,
+    pub(crate) update_badge_kind: u8,
+    pub(crate) update_badge_at: Option<Instant>,
+    pub(crate) update_badge_text: String,
+    pub(crate) update_progress: f32,
+    pub(crate) update_checking: bool,
+    pub(crate) update_downloading: bool,
+    pub(crate) status_hash: u64,
+    pub(crate) status_fade_at: Option<Instant>,
+    pub(crate) scratch: String,
+    pub(crate) field_ids: [Option<egui::Id>; 13],
+    pub(crate) mic_devices: Vec<String>,
+    pub(crate) exit_ip: String,
+    pub(crate) ssh_notice: String,
+    pub(crate) generated_pubkey: String,
+    pub(crate) probe_rx: Option<tokio::sync::mpsc::Receiver<Result<String, String>>>,
+    pub(crate) keygen_rx: Option<mpsc::Receiver<(Result<String, String>, std::path::PathBuf)>>,
+    pub(crate) tunnel_was_connected: bool,
+    pub(crate) ssh_port_text: String,
+    pub(crate) local_port_text: String,
+}
+
+impl CastApp {
+    pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(17, 17, 19);
+        visuals.window_fill = Color32::from_rgb(17, 17, 19);
+        visuals.extreme_bg_color = Color32::from_rgb(30, 30, 30);
+        visuals.override_text_color = Some(Color32::from_rgb(237, 237, 237));
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = CornerRadius::same(8);
+        visuals.selection.bg_fill = Color32::from_white_alpha(45);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_white_alpha(80));
+        creation.egui_ctx.set_visuals(visuals);
+        let config = AppConfig::load();
+        let (watcher, hotkey_error) = match crate::hotkey::Watcher::new(&config.hotkey) {
+            Ok(watcher) => (Some(watcher), String::new()),
+            Err(error) => (None, error),
+        };
+        let (tray, tray_error) = match crate::tray::Tray::new() {
+            Ok(tray) => (Some(tray), String::new()),
+            Err(error) => (None, error),
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("Не удалось создать асинхронный рантайм");
+        let ssh_port_text = config.ssh.ssh_port.to_string();
+        let local_port_text = config.ssh.local_port.to_string();
+        let initial_theme = theme_for_id(&config.theme);
+        let mut app = Self {
+            config,
+            watcher,
+            hotkey_error,
+            recorder: Recorder::new(runtime.handle().clone()),
+            runtime,
+            status: Status::Idle,
+            show_settings: false,
+            started_at: None,
+            done_at: None,
+            notice: String::new(),
+            events: None,
+            positioned: false,
+            window_size: Vec2::new(440.0, 108.0),
+            tray,
+            tray_error,
+            tray_category: 0,
+            hidden: false,
+            exit_requested: false,
+            woke_for_recording: false,
+            show_rx: None,
+            instance_rx: crate::take_show_receiver(),
+            liquid: LiquidBackground::new(&creation.egui_ctx),
+            anim_primary: initial_theme.primary,
+            anim_secondary: initial_theme.secondary,
+            anim_eq: initial_theme.eq,
+            wave_levels: [0.08; 36],
+            wave_vel: [0.0; 36],
+            shock_started_at: None,
+            shimmer_started_at: None,
+            current_level: 0.0,
+            frame_dt: 0.016,
+            last_frame: None,
+            bg_phase: 0.0,
+            blob_colors: [
+                Color32::from_rgb(59, 47, 99),
+                Color32::from_rgb(30, 78, 95),
+                Color32::from_rgb(74, 37, 69),
+            ],
+            blob_strength: [0.55, 0.5, 0.42],
+            last_polled_pos: None,
+            expected_pos: None,
+            pending_pos: None,
+            pending_pos_at: None,
+            pos_dragging: false,
+            pos_release_pending: false,
+            morph_quiet_until: None,
+            settings_tab: 0,
+            show_whisper_key: false,
+            show_llm_key: false,
+            saved_at: None,
+            update_rx: None,
+            update_version: None,
+            update_url: None,
+            update_badge_kind: 0,
+            update_badge_at: None,
+            update_badge_text: String::new(),
+            update_progress: 0.0,
+            update_checking: false,
+            update_downloading: false,
+            status_hash: 0,
+            status_fade_at: None,
+            scratch: String::new(),
+            field_ids: [None; 13],
+            mic_devices: list_input_devices(),
+            exit_ip: String::new(),
+            ssh_notice: String::new(),
+            generated_pubkey: String::new(),
+            probe_rx: None,
+            keygen_rx: None,
+            tunnel_was_connected: false,
+            ssh_port_text,
+            local_port_text,
+        };
+        if app.config.proxy_mode == ProxyMode::Builtin && app.config.ssh.auto_connect {
+            let _ = crate::net::global_tunnel().start(&app.config.ssh);
+        }
+        if !app.config.github_repo.trim().is_empty() {
+            app.spawn_update_check();
+        }
+        app
+    }
+
+    pub(crate) fn show_window(&mut self, context: &egui::Context) {
+        if self.hidden {
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.hidden = false;
+        }
+    }
+
+    pub(crate) fn hide_window(&mut self, context: &egui::Context) {
+        if !self.hidden {
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+    }
+
+    pub(crate) fn request_exit(&mut self, context: &egui::Context) {
+        self.exit_requested = true;
+        self.config.save();
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub(crate) fn poll_instance_show(&mut self, context: &egui::Context) {
+        let ready = self
+            .instance_rx
+            .as_ref()
+            .map(|receiver| receiver.try_recv().is_ok())
+            .unwrap_or(false);
+        if ready {
+            self.show_window(context);
+            context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    pub(crate) fn poll_show(&mut self, context: &egui::Context) {
+        if self
+            .show_rx
+            .as_ref()
+            .map(|receiver| receiver.try_recv().is_ok())
+            .unwrap_or(false)
+        {
+            self.show_rx = None;
+            self.show_window(context);
+        }
+    }
+
+    pub(crate) fn refresh_mics(&mut self) {
+        self.mic_devices = list_input_devices();
+    }
+
+    pub(crate) fn track_position(&mut self, context: &egui::Context, frame: &eframe::Frame) {
+        let current = context
+            .input(|input| input.viewport().outer_rect)
+            .map(|rect| rect.min)
+            .or_else(|| {
+                let window = frame.winit_window()?;
+                let position = window.outer_position().ok()?;
+                let scale = window.scale_factor() as f32;
+                if scale <= 0.0 {
+                    return None;
+                }
+                Some(egui::pos2(
+                    position.x as f32 / scale,
+                    position.y as f32 / scale,
+                ))
+            });
+        let Some(current) = current else { return };
+        let changed = self
+            .last_polled_pos
+            .map(|previous| (current - previous).length() > 0.5)
+            .unwrap_or(false);
+        self.last_polled_pos = Some(current);
+        if changed {
+            let quiet = self
+                .morph_quiet_until
+                .is_some_and(|until| Instant::now() < until);
+            let expected =
+                matches!(self.expected_pos, Some(expected) if (current - expected).length() < 3.0);
+            if quiet || expected {
+                self.pending_pos = None;
+                self.pending_pos_at = None;
+            } else {
+                self.pending_pos = Some(current);
+                self.pending_pos_at = Some(Instant::now());
+            }
+        }
+        let debounce_ready = !self.pos_dragging
+            && self
+                .pending_pos_at
+                .map(|at| at.elapsed() >= Duration::from_millis(300))
+                .unwrap_or(false);
+        if self.pos_release_pending && self.pending_pos.is_none() {
+            self.pos_release_pending = false;
+        }
+        if self.pending_pos.is_some() && (self.pos_release_pending || debounce_ready) {
+            if let Some(position) = self.pending_pos.take() {
+                self.pending_pos_at = None;
+                self.pos_release_pending = false;
+                self.config.window_x = Some(position.x);
+                self.config.window_y = Some(position.y);
+                self.config.save();
+                self.expected_pos = Some(position);
+            }
+        }
+    }
+
+    pub(crate) fn monitor(frame: &eframe::Frame) -> Option<(f32, f32, f32, f32)> {
+        let window = frame.winit_window()?;
+        let monitor = window.current_monitor()?;
+        let scale = window.scale_factor() as f32;
+        if scale <= 0.0 {
+            return None;
+        }
+        let pos = monitor.position();
+        let size = monitor.size();
+        Some((
+            pos.x as f32 / scale,
+            pos.y as f32 / scale,
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+        ))
+    }
+
+    pub(crate) fn saved_position(&self, frame: &eframe::Frame) -> Option<Pos2> {
+        let (x, y) = (self.config.window_x?, self.config.window_y?);
+        let (mx, my, mw, mh) = Self::monitor(frame)?;
+        if x >= mx - 100.0 && x <= mx + mw - 60.0 && y >= my - 40.0 && y <= my + mh - 60.0 {
+            Some(egui::pos2(x, y))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn default_position(&self, frame: &eframe::Frame, size: Vec2) -> Option<Pos2> {
+        let (mx, my, mw, mh) = Self::monitor(frame)?;
+        Some(egui::pos2(
+            mx + (mw - size.x) / 2.0,
+            my + mh - size.y - 64.0,
+        ))
+    }
+
+    pub(crate) fn effective_proxy_active(&self) -> bool {
+        match self.config.proxy_mode {
+            ProxyMode::Off => false,
+            ProxyMode::External => !self.config.proxy.trim().is_empty(),
+            ProxyMode::Builtin => crate::net::global_tunnel().connected_port().is_some(),
+        }
+    }
+}

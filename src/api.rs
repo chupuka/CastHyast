@@ -1,5 +1,4 @@
-use crate::config::{Config, ProxyMode};
-use std::path::PathBuf;
+use crate::config::{AppConfig, ProxyMode};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -11,7 +10,7 @@ pub enum WorkerEvent {
 
 const SYSTEM_PROMPT: &str = "Отредактируй голосовой ввод на русском языке: расставь знаки препинания и убери слова-паразиты, но строго сохраняй оригинальный стиль речи, сленг, мат и IT-англицизмы (не переводи их и не искажай). Верни только итоговый текст без пояснений";
 
-pub async fn run(config: Config, wav: Vec<u8>, events: mpsc::Sender<WorkerEvent>) {
+pub async fn run(config: AppConfig, wav: Vec<u8>, events: mpsc::Sender<WorkerEvent>) {
     let client = match build_client(&config) {
         Ok(client) => client,
         Err(error) => {
@@ -69,21 +68,21 @@ fn normalize_proxy(raw: &str) -> String {
     format!("socks5h://{trimmed}")
 }
 
-fn effective_proxy(config: &Config) -> Result<Option<String>, String> {
+fn effective_proxy(config: &AppConfig) -> Result<Option<String>, String> {
     match config.proxy_mode {
         ProxyMode::Off => Ok(None),
         ProxyMode::External => {
             let proxy = normalize_proxy(&config.proxy);
             Ok(if proxy.is_empty() { None } else { Some(proxy) })
         }
-        ProxyMode::Builtin => match crate::ssh_tunnel::global_tunnel().connected_port() {
+        ProxyMode::Builtin => match crate::net::global_tunnel().connected_port() {
             Some(port) => Ok(Some(format!("socks5h://127.0.0.1:{port}"))),
             None => Err("SSH-туннель не подключён".to_string()),
         },
     }
 }
 
-fn build_client(config: &Config) -> Result<reqwest::Client, String> {
+pub(crate) fn build_client(config: &AppConfig) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(10))
@@ -97,7 +96,7 @@ fn build_client(config: &Config) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
 }
 
-pub async fn fetch_exit_ip(config: &Config) -> Result<String, String> {
+pub async fn fetch_exit_ip(config: &AppConfig) -> Result<String, String> {
     let client = build_client(config)?;
     let response = client
         .get("https://api.ipify.org")
@@ -120,7 +119,7 @@ pub async fn fetch_exit_ip(config: &Config) -> Result<String, String> {
 
 async fn transcribe(
     client: &reqwest::Client,
-    config: &Config,
+    config: &AppConfig,
     wav: Vec<u8>,
 ) -> Result<String, String> {
     let part = reqwest::multipart::Part::bytes(wav)
@@ -158,7 +157,11 @@ async fn transcribe(
         .to_string())
 }
 
-async fn refine(client: &reqwest::Client, config: &Config, text: &str) -> Result<String, String> {
+async fn refine(
+    client: &reqwest::Client,
+    config: &AppConfig,
+    text: &str,
+) -> Result<String, String> {
     let key = if config.llm_api_key.trim().is_empty() {
         config.whisper_api_key.trim()
     } else {
@@ -225,133 +228,4 @@ fn endpoint(base: &str, path: &str) -> String {
 
 fn short(text: &str) -> String {
     text.chars().take(300).collect()
-}
-
-pub fn is_newer_version(remote: &str, current: &str) -> bool {
-    let (remote_parts, remote_len) = parse_version(remote);
-    let (current_parts, current_len) = parse_version(current);
-    for index in 0..remote_len.max(current_len) {
-        let remote_value = if index < remote_len {
-            remote_parts[index]
-        } else {
-            0
-        };
-        let current_value = if index < current_len {
-            current_parts[index]
-        } else {
-            0
-        };
-        if remote_value != current_value {
-            return remote_value > current_value;
-        }
-    }
-    false
-}
-
-fn parse_version(version: &str) -> ([u64; 8], usize) {
-    let mut parts = [0u64; 8];
-    let mut count = 0usize;
-    for part in version
-        .trim()
-        .trim_start_matches('v')
-        .split(['.', '-', '_'])
-    {
-        if count < 8 {
-            parts[count] = part.parse::<u64>().unwrap_or(0);
-            count += 1;
-        }
-    }
-    (parts, count)
-}
-
-pub async fn fetch_latest_release(config: &Config) -> Result<Option<(String, String)>, String> {
-    let repo = config.github_repo.trim();
-    if repo.is_empty() {
-        return Ok(None);
-    }
-    let client = build_client(config)?;
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let response = client
-        .get(&url)
-        .header("User-Agent", "CastHyast")
-        .send()
-        .await
-        .map_err(|e| format!("Запрос релиза не выполнен: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub вернул ошибку {}", response.status()));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Некорректный ответ GitHub: {e}"))?;
-    let tag = value
-        .get("tag_name")
-        .and_then(|i| i.as_str())
-        .unwrap_or_default()
-        .trim()
-        .trim_start_matches('v')
-        .to_string();
-    if tag.is_empty() || !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
-    }
-    let mut exe_url = None;
-    if let Some(assets) = value.get("assets").and_then(|i| i.as_array()) {
-        for asset in assets {
-            let name = asset
-                .get("name")
-                .and_then(|i| i.as_str())
-                .unwrap_or_default();
-            if name.to_ascii_lowercase().ends_with(".exe") {
-                exe_url = asset
-                    .get("browser_download_url")
-                    .and_then(|i| i.as_str())
-                    .map(|i| i.to_string());
-                break;
-            }
-        }
-    }
-    match exe_url {
-        Some(download_url) => Ok(Some((tag, download_url))),
-        None => Err("В релизе нет файла .exe".to_string()),
-    }
-}
-
-pub async fn download_release(
-    config: &Config,
-    url: &str,
-    progress: &tokio::sync::mpsc::Sender<f32>,
-) -> Result<PathBuf, String> {
-    let client = build_client(config)?;
-    let mut response = client
-        .get(url)
-        .header("User-Agent", "CastHyast")
-        .send()
-        .await
-        .map_err(|e| format!("Загрузка обновления не выполнена: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Сервер вернул ошибку {} при загрузке",
-            response.status()
-        ));
-    }
-    let total = response.content_length().unwrap_or(0);
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!("Не удалось скачать обновление: {e}"))?
-    {
-        bytes.extend_from_slice(&chunk);
-        if total > 0 {
-            let _ = progress.try_send(bytes.len() as f32 / total as f32);
-        }
-    }
-    let _ = progress.try_send(1.0);
-    let target = std::env::temp_dir().join("cast-hyast-update.exe");
-    let write_target = target.clone();
-    tokio::task::spawn_blocking(move || std::fs::write(&write_target, &bytes))
-        .await
-        .map_err(|e| format!("Не удалось сохранить обновление: {e}"))?
-        .map_err(|e| format!("Не удалось сохранить обновление: {e}"))?;
-    Ok(target)
 }
