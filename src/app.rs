@@ -50,8 +50,7 @@ pub struct CastApp {
     anim_primary: Color32,
     anim_secondary: Color32,
     anim_eq: Color32,
-    wave_levels: [f32; 36],
-    wave_peaks: [f32; 36],
+    wave_levels: [f32; 32],
     wave_vel: [f32; 36],
     shock_started_at: Option<Instant>,
     shimmer_started_at: Option<Instant>,
@@ -123,7 +122,6 @@ impl CastApp {
             .expect("Не удалось создать асинхронный рантайм");
         let ssh_port_text = config.ssh.ssh_port.to_string();
         let local_port_text = config.ssh.local_port.to_string();
-        let initial_anim = anim_for_id(&config.anim_mode);
         let mut app = Self {
             config,
             watcher,
@@ -147,11 +145,10 @@ impl CastApp {
             show_rx: None,
             instance_rx: platform::take_show_receiver(),
             liquid: LiquidBackground::new(&creation.egui_ctx),
-            anim_primary: initial_anim.primary,
-            anim_secondary: initial_anim.secondary,
-            anim_eq: initial_anim.eq,
-            wave_levels: [0.08; 36],
-            wave_peaks: [0.0; 36],
+            anim_primary: Color32::from_rgb(124, 158, 255),
+            anim_secondary: Color32::from_rgb(79, 70, 229),
+            anim_eq: Color32::from_rgb(165, 180, 252),
+            wave_levels: [0.08; 32],
             wave_vel: [0.0; 36],
             shock_started_at: None,
             shimmer_started_at: None,
@@ -880,7 +877,6 @@ impl CastApp {
         } else {
             0.0
         };
-        let anim_def = anim_for_id(&self.config.anim_mode);
         let anim_primary = self.anim_primary;
         let anim_secondary = self.anim_secondary;
         self.liquid.draw(
@@ -889,7 +885,6 @@ impl CastApp {
             anim_primary,
             anim_secondary,
             LiquidFrame {
-                anim: anim_def,
                 level: self.current_level,
                 recording: matches!(self.status, Status::Recording),
                 recognizing: matches!(self.status, Status::Busy(_)),
@@ -1382,7 +1377,7 @@ impl CastApp {
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
         let dt = self.frame_dt.clamp(0.001, 0.033);
-        let bars = 36usize;
+        let bars = 32usize;
         let spacing = rect.width() / bars as f32;
         let bar_width = (spacing * 0.42).max(2.0);
         let center_y = rect.center().y;
@@ -1394,10 +1389,8 @@ impl CastApp {
             ],
             Stroke::new(1.0, Color32::from_white_alpha(18)),
         );
-        let anim_id = anim_for_id(&self.config.anim_mode).id;
-        let mut curve_points: Vec<(Pos2, Color32)> = Vec::with_capacity(bars);
         for index in 0..bars {
-            let edge_pos = (index as f32 - 17.5) / 17.5;
+            let edge_pos = (index as f32 - 15.5) / 15.5;
             let target = match &self.status {
                 Status::Recording => {
                     let lvl = self.current_level;
@@ -1442,7 +1435,6 @@ impl CastApp {
                 self.wave_vel[index] = self.wave_vel[index].min(0.0);
             }
             let level = self.wave_levels[index].clamp(0.03, 1.0);
-            self.wave_peaks[index] = level.max(self.wave_peaks[index] - dt * 0.22);
             let height = (3.0 + level * 30.0).min(rect.height());
             let x = rect.left() + spacing * index as f32 + (spacing - bar_width) / 2.0;
             let center_factor = 1.0 - edge_pos.abs() * 0.45;
@@ -1459,7 +1451,7 @@ impl CastApp {
                 ),
                 Status::Busy(_) => {
                     let sweep = (time * 0.45).rem_euclid(1.0);
-                    let sweep_dist = (index as f32 / 35.0 - sweep).abs();
+                    let sweep_dist = (index as f32 / 31.0 - sweep).abs();
                     let sweep_boost = 1.0 + 0.9 * (-(sweep_dist * sweep_dist) / 0.004).exp();
                     let shimmer =
                         0.45 + 0.35 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin());
@@ -1468,120 +1460,26 @@ impl CastApp {
                 Status::Done => anim_pair,
                 _ => scaled_alpha(anim_pair, 0.45),
             };
-            if anim_id == "ripples" {
-                curve_points.push((
-                    egui::pos2(x + bar_width / 2.0, center_y - height / 2.0),
-                    color,
-                ));
-            } else if anim_id == "grid" {
-                let segments = 10usize;
-                let max_h = 30.0f32.min(rect.height());
-                let seg_h = max_h / segments as f32;
-                for seg in 0..segments {
-                    let frac = ((seg as f32 + 0.5) / segments as f32 - 0.5).abs() * 2.0;
-                    let lit = frac <= level;
-                    let seg_color = if lit {
-                        color
-                    } else {
-                        Color32::from_rgba_unmultiplied(
-                            self.anim_eq.r(),
-                            self.anim_eq.g(),
-                            self.anim_eq.b(),
-                            18,
-                        )
-                    };
-                    let seg_y = center_y - max_h / 2.0 + seg_h * seg as f32;
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            egui::pos2(x, seg_y + 0.4),
-                            egui::pos2(x + bar_width, seg_y + seg_h - 0.4),
-                        ),
-                        CornerRadius::same(1),
-                        seg_color,
-                    );
-                }
-                let peak_y = center_y - self.wave_peaks[index] * max_h / 2.0;
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(x - 1.0, peak_y - 0.9),
-                        egui::pos2(x + bar_width + 1.0, peak_y + 0.9),
-                    ),
-                    CornerRadius::same(1),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 200),
-                );
-            } else {
-                let glow_alpha =
-                    ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
-                let glow_color =
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha);
-                let glow_height = (height + 8.0).min(rect.height());
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(x - 2.0, center_y - glow_height / 2.0),
-                        egui::pos2(x + bar_width + 2.0, center_y + glow_height / 2.0),
-                    ),
-                    CornerRadius::same(4),
-                    glow_color,
-                );
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        egui::pos2(x, center_y - height / 2.0),
-                        egui::pos2(x + bar_width, center_y + height / 2.0),
-                    ),
-                    CornerRadius::same(2),
-                    color,
-                );
-            }
-        }
-        if anim_id == "ripples" && curve_points.len() >= 2 {
-            let mids: Vec<Pos2> = curve_points
-                .windows(2)
-                .map(|pair| {
-                    egui::pos2(
-                        (pair[0].0.x + pair[1].0.x) * 0.5,
-                        (pair[0].0.y + pair[1].0.y) * 0.5,
-                    )
-                })
-                .collect();
-            let last = curve_points.len() - 1;
-            let mut segments: Vec<(Pos2, Pos2, Pos2, Color32)> = vec![(
-                curve_points[0].0,
-                curve_points[0].0,
-                mids[0],
-                curve_points[0].1,
-            )];
-            for index in 1..last {
-                segments.push((
-                    mids[index - 1],
-                    curve_points[index].0,
-                    mids[index],
-                    curve_points[index].1,
-                ));
-            }
-            segments.push((
-                mids[last - 1],
-                curve_points[last].0,
-                curve_points[last].0,
-                curve_points[last].1,
-            ));
-            for (width, alpha_factor) in [(5.0f32, 0.16f32), (2.0, 1.0)] {
-                for (start, control, end, seg_color) in &segments {
-                    let colored = Color32::from_rgba_unmultiplied(
-                        seg_color.r(),
-                        seg_color.g(),
-                        seg_color.b(),
-                        ((seg_color.a() as f32) * alpha_factor) as u8,
-                    );
-                    painter.add(egui::epaint::Shape::CubicBezier(
-                        egui::epaint::CubicBezierShape::from_points_stroke(
-                            [*start, *control, *control, *end],
-                            false,
-                            Color32::TRANSPARENT,
-                            Stroke::new(width, colored),
-                        ),
-                    ));
-                }
-            }
+            let glow_alpha = ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
+            let glow_color =
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha);
+            let glow_height = (height + 8.0).min(rect.height());
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x - 2.0, center_y - glow_height / 2.0),
+                    egui::pos2(x + bar_width + 2.0, center_y + glow_height / 2.0),
+                ),
+                CornerRadius::same(4),
+                glow_color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x, center_y - height / 2.0),
+                    egui::pos2(x + bar_width, center_y + height / 2.0),
+                ),
+                CornerRadius::same(2),
+                color,
+            );
         }
     }
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
@@ -1595,9 +1493,13 @@ impl CastApp {
         segmented_control(ui, &mut self.settings_tab);
         ui.add_space(10.0);
         let mut changed = false;
-        let settings_width = ui.available_width();
-        egui::ScrollArea::vertical().max_width(settings_width).max_height((ui.available_height() - 50.0).max(120.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.set_width(settings_width);
+        let content_w = ui.available_width();
+        ui.vertical(|ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+            egui::ScrollArea::vertical().max_width(content_w).max_height((ui.available_height() - 50.0).max(120.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
         match self.settings_tab {
             0 => {
                 section_card(ui, |ui| {
@@ -1641,23 +1543,6 @@ impl CastApp {
             }
             _ => {
                 section_card(ui, |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        row_label(ui, "Анимация");
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            for anim in ANIMS {
-                                if anim_chip(ui, &anim, self.config.anim_mode == anim.id).clicked() {
-                                    self.config.anim_mode = anim.id.to_string();
-                                    changed = true;
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
                     ui.vertical(|ui| {
                         changed |= toggle_row(ui, "Автовставка", &mut self.config.auto_insert, "insert_toggle");
                         ui.add_space(6.0);
@@ -1988,6 +1873,7 @@ impl CastApp {
                 self.saved_at = Some(Instant::now());
                 self.show_settings = false;
             }
+            });
         });
         if changed {
             self.config.save();
@@ -2102,18 +1988,6 @@ impl eframe::App for CastApp {
             _ => 796.0,
         };
         let tab_h = context.animate_value_with_time(egui::Id::unique("tab_h"), tab_target, 0.25);
-        let anim_def = anim_for_id(&self.config.anim_mode);
-        self.anim_primary =
-            animate_color(&context, egui::Id::unique("anim_primary"), anim_def.primary);
-        self.anim_secondary = animate_color(
-            &context,
-            egui::Id::unique("anim_secondary"),
-            anim_def.secondary,
-        );
-        self.anim_eq = animate_color(&context, egui::Id::unique("anim_eq"), anim_def.eq);
-        let anim_animating = self.anim_primary != anim_def.primary
-            || self.anim_secondary != anim_def.secondary
-            || self.anim_eq != anim_def.eq;
         let size = Vec2::new(
             440.0 + 20.0 * progress,
             108.0 + (tab_h - 108.0) * progress + update_extra * (1.0 - progress),
@@ -2171,8 +2045,7 @@ impl eframe::App for CastApp {
             }
         }
         let animating = (progress - settings_target).abs() > 0.002
-            || (update_extra - update_target).abs() > 0.5
-            || anim_animating;
+            || (update_extra - update_target).abs() > 0.5;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }

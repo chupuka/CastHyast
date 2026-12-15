@@ -510,95 +510,6 @@ pub fn text_width(ui: &egui::Ui, label: &str, size: f32) -> f32 {
         .x
 }
 
-#[derive(Clone, Copy)]
-pub struct AnimDef {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub primary: Color32,
-    pub secondary: Color32,
-    pub eq: Color32,
-}
-
-pub const ANIMS: [AnimDef; 4] = [
-    AnimDef {
-        id: "liquid",
-        name: "Жидкость",
-        primary: Color32::from_rgb(124, 158, 255),
-        secondary: Color32::from_rgb(79, 70, 229),
-        eq: Color32::from_rgb(165, 180, 252),
-    },
-    AnimDef {
-        id: "ripples",
-        name: "Квантовая рябь",
-        primary: Color32::from_rgb(56, 189, 248),
-        secondary: Color32::from_rgb(3, 105, 161),
-        eq: Color32::from_rgb(125, 211, 252),
-    },
-    AnimDef {
-        id: "aurora",
-        name: "Северное сияние",
-        primary: Color32::from_rgb(52, 211, 153),
-        secondary: Color32::from_rgb(139, 92, 246),
-        eq: Color32::from_rgb(167, 243, 208),
-    },
-    AnimDef {
-        id: "grid",
-        name: "Кибер-матрица",
-        primary: Color32::from_rgb(34, 197, 94),
-        secondary: Color32::from_rgb(21, 128, 61),
-        eq: Color32::from_rgb(134, 239, 172),
-    },
-];
-
-pub fn anim_for_id(id: &str) -> AnimDef {
-    ANIMS
-        .iter()
-        .find(|anim| anim.id == id)
-        .copied()
-        .unwrap_or(ANIMS[0])
-}
-
-pub fn animate_color(context: &egui::Context, id: egui::Id, target: Color32) -> Color32 {
-    let r = context.animate_value_with_time(id.with("r"), target.r() as f32, 0.4);
-    let g = context.animate_value_with_time(id.with("g"), target.g() as f32, 0.4);
-    let b = context.animate_value_with_time(id.with("b"), target.b() as f32, 0.4);
-    Color32::from_rgb(
-        r.clamp(0.0, 255.0) as u8,
-        g.clamp(0.0, 255.0) as u8,
-        b.clamp(0.0, 255.0) as u8,
-    )
-}
-
-pub fn anim_chip(ui: &mut egui::Ui, anim: &AnimDef, active: bool) -> egui::Response {
-    let width = text_width(ui, anim.name, 11.0) + 34.0;
-    let (response, rect) = glass_frame(
-        ui,
-        Vec2::new(width, 22.0),
-        6,
-        anim.id,
-        active,
-        12,
-        false,
-        true,
-    );
-    let painter = ui.painter();
-    let center = egui::pos2(rect.left() + 11.0, rect.center().y);
-    painter.circle_filled(center, 4.0, anim.primary);
-    painter.circle_filled(
-        center + Vec2::new(-1.2, -1.2),
-        1.4,
-        Color32::from_white_alpha(130),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        anim.name,
-        FontId::proportional(11.0),
-        if active { C_TEXT } else { C_MUTE },
-    );
-    response
-}
-
 pub fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f32, color: Color32) {
     let steps = 22usize;
     let start = time * 5.0 - std::f32::consts::FRAC_PI_2;
@@ -717,18 +628,10 @@ pub fn status_badge(painter: &egui::Painter, rect: Rect, ok: bool, label: &str, 
 }
 
 pub struct LiquidFrame {
-    pub anim: AnimDef,
     pub level: f32,
     pub recording: bool,
     pub recognizing: bool,
     pub flash: f32,
-}
-
-pub struct AuroraParticle {
-    x: f32,
-    speed: f32,
-    size: f32,
-    phase: f32,
 }
 
 pub struct LiquidBackground {
@@ -740,32 +643,12 @@ pub struct LiquidBackground {
     last_set: Option<Instant>,
     sent_primary: Color32,
     sent_secondary: Color32,
-    pulses: Vec<[f32; 3]>,
-    particles: Vec<AuroraParticle>,
-    particle_time: f32,
-    last_pulse_flow: f32,
 }
 
 impl LiquidBackground {
     pub fn new(context: &egui::Context) -> Self {
         let image = egui::ColorImage::filled([64, 48], Color32::BLACK);
         let texture = context.load_texture("liquid", image, egui::TextureOptions::LINEAR);
-        let mut seed: u32 = 0x2545_F491;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed as f32 / u32::MAX as f32
-        };
-        let mut particles: Vec<AuroraParticle> = Vec::with_capacity(36);
-        for _ in 0..36 {
-            particles.push(AuroraParticle {
-                x: rnd(),
-                speed: 0.05 + rnd() * 0.10,
-                size: 0.6 + rnd() * 1.4,
-                phase: rnd(),
-            });
-        }
         Self {
             texture,
             noise: make_noise(context),
@@ -775,10 +658,6 @@ impl LiquidBackground {
             last_set: None,
             sent_primary: Color32::BLACK,
             sent_secondary: Color32::BLACK,
-            pulses: Vec::new(),
-            particles,
-            particle_time: 0.0,
-            last_pulse_flow: -10.0,
         }
     }
 
@@ -809,27 +688,6 @@ impl LiquidBackground {
             1.0
         };
         self.flow_time += dt * speed;
-        let particle_speed = if frame.recording {
-            0.25 + 1.8 * level
-        } else if frame.recognizing {
-            0.6
-        } else {
-            0.10
-        };
-        self.particle_time += dt * particle_speed;
-        if frame.recording && level > 0.20 && self.flow_time - self.last_pulse_flow > 0.45 {
-            self.last_pulse_flow = self.flow_time;
-            let jitter = (self.pulses.len() as f32 * 0.618).fract();
-            self.pulses.push([
-                (jitter - 0.5) * 0.6,
-                ((jitter * 1.7).fract() - 0.5) * 0.4,
-                self.flow_time,
-            ]);
-            if self.pulses.len() > 14 {
-                self.pulses.remove(0);
-            }
-        }
-        self.pulses.retain(|pulse| self.flow_time - pulse[2] < 2.8);
         let anim_changed = primary != self.sent_primary || secondary != self.sent_secondary;
         let interval_ready = self
             .last_set
@@ -841,12 +699,7 @@ impl LiquidBackground {
             || anim_changed
             || interval_ready
         {
-            self.rebuild(
-                primary,
-                secondary,
-                &frame,
-                rect.width() / rect.height().max(1.0),
-            );
+            self.rebuild(primary, secondary, &frame);
             let image = egui::ColorImage::new([64, 48], self.pixels.clone());
             self.texture.set(image, egui::TextureOptions::LINEAR);
             self.last_set = Some(now);
@@ -878,7 +731,7 @@ impl LiquidBackground {
         }
     }
 
-    fn rebuild(&mut self, primary: Color32, secondary: Color32, frame: &LiquidFrame, aspect: f32) {
+    fn rebuild(&mut self, primary: Color32, secondary: Color32, frame: &LiquidFrame) {
         let level = frame.level.clamp(0.0, 1.0);
         let mut eff_primary = primary;
         let mut eff_secondary = secondary;
@@ -895,91 +748,16 @@ impl LiquidBackground {
             let y = index / 64;
             let u = (x as f32 + 0.5) / 64.0;
             let v = (y as f32 + 0.5) / 48.0;
-            let corrected_x = (u - 0.5) * aspect;
-            let corrected_y = v - 0.5;
-            let center_dist = (corrected_x * corrected_x + corrected_y * corrected_y).sqrt();
-            let mut col = match frame.anim.id {
-                "ripples" => {
-                    let mut ring = 0.0f32;
-                    for pulse in &self.pulses {
-                        let age = self.flow_time - pulse[2];
-                        let radius = age * 0.45;
-                        let pdx = corrected_x - pulse[0];
-                        let pdy = corrected_y - pulse[1];
-                        let pdist = (pdx * pdx + pdy * pdy).sqrt();
-                        let band = (pdist - radius) * (pdist - radius) / 0.0018;
-                        ring += (-band).exp() * (-age * 1.1).exp();
-                    }
-                    let lattice = (0.5
-                        + 0.5 * (u * 42.0 + 1.5 * (v * 20.0 - self.flow_time * 1.3).sin()).sin())
-                        * (0.5 + 0.5 * (v * 36.0 - self.flow_time * 1.1).cos().sin());
-                    let glow = (-(center_dist * center_dist) / 0.02).exp() * (0.35 + 0.65 * level);
-                    let mut mixed =
-                        lerp_color(base, eff_primary, (ring * 0.55 * boost).clamp(0.0, 1.0));
-                    mixed = lerp_color(
-                        mixed,
-                        eff_secondary,
-                        (lattice * 0.16 * boost).clamp(0.0, 1.0),
-                    );
-                    lerp_color(mixed, eff_primary, (glow * 0.30).clamp(0.0, 1.0))
-                }
-                "aurora" => {
-                    let mut mixed = base;
-                    for band in 0..3usize {
-                        let k = band as f32;
-                        let cy = 0.28
-                            + 0.18 * k
-                            + 0.07 * (u * 3.0 + self.flow_time * (0.35 + 0.15 * k) + k * 2.1).sin();
-                        let dyv = v - cy;
-                        let band_i = (-(dyv * dyv) / 0.0035).exp()
-                            * (0.55
-                                + 0.45
-                                    * (u * 8.0 - self.flow_time * (0.8 + 0.3 * k) + k * 1.7).sin());
-                        let band_color = if band == 0 {
-                            eff_primary
-                        } else if band == 1 {
-                            eff_secondary
-                        } else {
-                            lerp_color(eff_primary, eff_secondary, 0.5)
-                        };
-                        mixed =
-                            lerp_color(mixed, band_color, (band_i * 0.45 * boost).clamp(0.0, 1.0));
-                    }
-                    mixed
-                }
-                "grid" => {
-                    let fx = (x % 4) as f32 / 4.0 - 0.5;
-                    let fy = (y % 4) as f32 / 4.0 - 0.5;
-                    let dot_dist = (fx * fx + fy * fy).sqrt();
-                    let dot = ((0.42 - dot_dist) / 0.42).clamp(0.0, 1.0);
-                    let ring_r = (self.flow_time * 0.45).rem_euclid(2.2);
-                    let ring_band = center_dist - ring_r;
-                    let ring = (-(ring_band * ring_band) / 0.02).exp();
-                    let brightness = dot * (0.18 + ring * (0.8 + 1.2 * level) * boost);
-                    let mixed = lerp_color(base, eff_primary, (brightness * 0.55).clamp(0.0, 1.0));
-                    lerp_color(
-                        mixed,
-                        eff_secondary,
-                        (ring * dot * 0.45 * boost).clamp(0.0, 1.0),
-                    )
-                }
-                _ => {
-                    let wx = u
-                        + 0.16 * (v * 9.42 + t * 1.9).sin()
-                        + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
-                    let wy = v
-                        + 0.16 * (u * 8.17 - t * 1.6).cos()
-                        + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
-                    let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
-                    let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
-                    let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
-                    let i2 = smooth01(0.5 + 0.5 * field2).powf(1.4);
-                    let mut mixed =
-                        lerp_color(base, eff_primary, (i1 * 0.30 * boost).clamp(0.0, 1.0));
-                    mixed = lerp_color(mixed, eff_secondary, (i2 * 0.24 * boost).clamp(0.0, 1.0));
-                    mixed
-                }
-            };
+            let wx =
+                u + 0.16 * (v * 9.42 + t * 1.9).sin() + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
+            let wy =
+                v + 0.16 * (u * 8.17 - t * 1.6).cos() + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
+            let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
+            let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
+            let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
+            let i2 = smooth01(0.5 + 0.5 * field2).powf(1.4);
+            let mut col = lerp_color(base, eff_primary, (i1 * 0.30 * boost).clamp(0.0, 1.0));
+            col = lerp_color(col, eff_secondary, (i2 * 0.24 * boost).clamp(0.0, 1.0));
             if frame.flash > 0.001 {
                 col = lerp_color(
                     col,
@@ -996,35 +774,6 @@ impl LiquidBackground {
                 (col.g() as f32 * vignette).clamp(0.0, 255.0) as u8,
                 (col.b() as f32 * vignette).clamp(0.0, 255.0) as u8,
             );
-        }
-        if frame.anim.id == "aurora" {
-            for particle in &self.particles {
-                let cycle = (particle.phase + self.particle_time * particle.speed).fract();
-                let py = (1.0 - cycle) * 47.0;
-                let px = (particle.x
-                    + 0.03 * (self.particle_time * 0.7 + particle.phase * 40.0).sin())
-                .clamp(0.0, 1.0)
-                    * 63.0;
-                let cx = px.round() as i32;
-                let cy = py.round() as i32;
-                for oy in -1..=1 {
-                    for ox in -1..=1 {
-                        let tx = cx + ox;
-                        let ty = cy + oy;
-                        if !(0..64).contains(&tx) || !(0..48).contains(&ty) {
-                            continue;
-                        }
-                        let falloff = (1.0 - ((ox * ox + oy * oy) as f32).sqrt() / 1.8).max(0.0);
-                        let strength = (falloff * particle.size * 0.35).clamp(0.0, 1.0);
-                        let idx = (ty * 64 + tx) as usize;
-                        self.pixels[idx] = lerp_color(
-                            self.pixels[idx],
-                            Color32::from_rgb(220, 255, 240),
-                            strength,
-                        );
-                    }
-                }
-            }
         }
     }
 }
@@ -1180,15 +929,18 @@ pub fn glass_input(
     salt: &str,
 ) -> bool {
     let mut changed = false;
+    let total_w = ui.available_width();
     ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), FIELD_H),
+        Vec2::new(total_w, FIELD_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            ui.set_width(total_w);
+            ui.set_max_width(total_w);
             row_label(ui, label);
             ui.add_space(6.0);
             let visible_now = show.as_ref().map(|flag| **flag).unwrap_or(false);
             let right_pad = if show.is_some() { 50.0 } else { 28.0 };
-            let field_w = ui.available_width().max(60.0);
+            let field_w = ui.available_width().max(10.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(field_w, FIELD_H), Sense::hover());
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::same(7), Color32::from_black_alpha(75));
@@ -1339,20 +1091,27 @@ pub fn reset_text_state(context: &egui::Context, id: egui::Id, char_count: usize
 }
 
 pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let width = ui.available_width() - 4.0;
-    let response = ui.horizontal(|ui| {
-        ui.add_space(2.0);
-        egui::Frame::NONE
-            .fill(Color32::from_black_alpha(85))
-            .stroke(Stroke::new(1.0, Color32::from_black_alpha(110)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(10)
-            .show(ui, |ui| {
-                ui.set_width((width - 20.0).max(10.0));
+    let inner_w = (ui.available_width() - 24.0).max(10.0);
+    let response = egui::Frame::NONE
+        .fill(Color32::from_black_alpha(85))
+        .stroke(Stroke::new(1.0, Color32::from_black_alpha(110)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(10)
+        .outer_margin(egui::Margin {
+            left: 2,
+            right: 2,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 add(ui)
             })
-    });
-    let rect = response.inner.response.rect;
+            .inner
+        });
+    let rect = response.response.rect;
     ui.painter().line_segment(
         [
             egui::pos2(rect.left() + 12.0, rect.top() + 0.5),
@@ -1360,7 +1119,7 @@ pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
         ],
         Stroke::new(1.0, Color32::from_white_alpha(20)),
     );
-    response.inner.inner
+    response.inner
 }
 
 pub fn section_caption(ui: &mut egui::Ui, text: &str) {
