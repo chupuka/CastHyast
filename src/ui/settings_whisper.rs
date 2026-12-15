@@ -12,6 +12,7 @@ impl CastApp {
                 None,
                 &mut self.field_ids[0],
                 "whisper_url",
+                LABEL_W,
             );
             ui.add_space(6.0);
             *changed |= glass_input(
@@ -23,6 +24,7 @@ impl CastApp {
                 Some(&mut self.show_whisper_key),
                 &mut self.field_ids[1],
                 "whisper_eye",
+                LABEL_W,
             );
             ui.add_space(6.0);
             *changed |= glass_input(
@@ -34,6 +36,7 @@ impl CastApp {
                 None,
                 &mut self.field_ids[2],
                 "whisper_model",
+                LABEL_W,
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

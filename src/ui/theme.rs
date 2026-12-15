@@ -79,6 +79,7 @@ pub struct LiquidFrame {
     pub recording: bool,
     pub recognizing: bool,
     pub flash: f32,
+    pub vel: Vec2,
 }
 
 pub struct LiquidBackground {
@@ -193,16 +194,22 @@ impl LiquidBackground {
         }
         let boost = if frame.recognizing { 1.3 } else { 1.0 };
         let t = self.flow_time * 0.14;
+        let slosh_x = (frame.vel.x * 0.0012).clamp(-0.10, 0.10);
+        let slosh_y = (frame.vel.y * 0.0012).clamp(-0.10, 0.10);
         let base = Color32::from_rgb(13, 14, 19);
         for (index, pixel) in self.pixels.iter_mut().enumerate() {
             let x = index % 64;
             let y = index / 64;
             let u = (x as f32 + 0.5) / 64.0;
             let v = (y as f32 + 0.5) / 48.0;
-            let wx =
-                u + 0.16 * (v * 9.42 + t * 1.9).sin() + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
-            let wy =
-                v + 0.16 * (u * 8.17 - t * 1.6).cos() + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
+            let wx = u
+                + slosh_x
+                + 0.16 * (v * 9.42 + t * 1.9).sin()
+                + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
+            let wy = v
+                + slosh_y
+                + 0.16 * (u * 8.17 - t * 1.6).cos()
+                + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
             let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
             let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
             let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
@@ -327,19 +334,16 @@ pub fn rounded_mask(point: Pos2, rect: Rect, radius: f32) -> f32 {
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
     Color32::from_rgba_unmultiplied(
-        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t) as u8,
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
     )
 }
 
 pub fn scaled_alpha(color: Color32, factor: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        (color.a() as f32 * factor.clamp(0.0, 1.0)) as u8,
-    )
+    let alpha = (color.a() as f32 * factor.clamp(0.0, 1.0)) as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }

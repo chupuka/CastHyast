@@ -262,6 +262,8 @@ impl CastApp {
                 ))
             });
         let Some(current) = current else { return };
+        self.backgrounds.motion.update(current, self.pos_dragging);
+        self.step_window_snap(context, current);
         let changed = self
             .last_polled_pos
             .map(|previous| (current - previous).length() > 0.5)

@@ -71,7 +71,6 @@ impl CastApp {
                     }
                 }
             });
-            ui.add_space(8.0);
             match self.config.proxy_mode {
                 ProxyMode::Off => {
                     ui.label(
@@ -90,6 +89,7 @@ impl CastApp {
                         None,
                         &mut self.field_ids[6],
                         "proxy_field",
+                        LABEL_W,
                     );
                 }
                 ProxyMode::Builtin => {
@@ -97,7 +97,6 @@ impl CastApp {
                     let state = tunnel.state();
                     if let crate::net::TunnelState::Failed { detail, .. } = &state {
                         if !detail.is_empty() {
-                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(detail.as_str())
                                     .font(FontId::monospace(10.5))
@@ -145,18 +144,36 @@ impl CastApp {
                             self.spawn_exit_ip_check();
                         }
                     });
-                    ui.add_space(6.0);
-                    *changed |= glass_input(
-                        ui,
-                        "Хост",
-                        &mut self.config.ssh.host,
-                        "vps.example.com или IP",
-                        false,
-                        None,
-                        &mut self.field_ids[8],
-                        "ssh_host",
-                    );
-                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let total_w = ui.available_width();
+                        ui.allocate_ui(Vec2::new((total_w - 6.0) * 0.72, FIELD_H), |ui| {
+                            *changed |= glass_input(
+                                ui,
+                                "Хост",
+                                &mut self.config.ssh.host,
+                                "vps.example.com или IP",
+                                false,
+                                None,
+                                &mut self.field_ids[8],
+                                "ssh_host",
+                                46.0,
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new((total_w - 6.0) * 0.28, FIELD_H), |ui| {
+                            *changed |= glass_input(
+                                ui,
+                                "Порт SSH",
+                                &mut self.ssh_port_text,
+                                "22",
+                                false,
+                                None,
+                                &mut self.field_ids[10],
+                                "ssh_port",
+                                58.0,
+                            );
+                        });
+                    });
                     *changed |= glass_input(
                         ui,
                         "Пользователь",
@@ -166,33 +183,24 @@ impl CastApp {
                         None,
                         &mut self.field_ids[9],
                         "ssh_user",
+                        LABEL_W,
                     );
-                    ui.add_space(6.0);
-                    *changed |= glass_input(
-                        ui,
-                        "Порт SSH",
-                        &mut self.ssh_port_text,
-                        "22",
-                        false,
-                        None,
-                        &mut self.field_ids[10],
-                        "ssh_port",
-                    );
-                    ui.add_space(6.0);
-                    *changed |= glass_input(
-                        ui,
-                        "Ключ",
-                        &mut self.config.ssh.identity_file,
-                        "Пусто — все ключи из ~/.ssh",
-                        false,
-                        None,
-                        &mut self.field_ids[11],
-                        "ssh_identity",
-                    );
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        row_label(ui, "Локальный порт");
-                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let total_w = ui.available_width();
+                        ui.allocate_ui(Vec2::new((total_w - 6.0) * 0.72, FIELD_H), |ui| {
+                            *changed |= glass_input(
+                                ui,
+                                "Ключ",
+                                &mut self.config.ssh.identity_file,
+                                "Пусто — все ключи из ~/.ssh",
+                                false,
+                                None,
+                                &mut self.field_ids[11],
+                                "ssh_identity",
+                                40.0,
+                            );
+                        });
                         let mut auto_local = self.config.ssh.local_port == 0;
                         if glass_toggle(ui, &mut auto_local, "ssh_local_auto") {
                             if auto_local {
@@ -210,7 +218,6 @@ impl CastApp {
                         );
                     });
                     if self.config.ssh.local_port != 0 {
-                        ui.add_space(6.0);
                         *changed |= glass_input(
                             ui,
                             "Порт",
@@ -220,6 +227,7 @@ impl CastApp {
                             None,
                             &mut self.field_ids[12],
                             "ssh_local_port",
+                            LABEL_W,
                         );
                     }
                     if let Ok(value) = self.ssh_port_text.trim().parse::<u16>() {
@@ -238,14 +246,11 @@ impl CastApp {
                             }
                         }
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if text_button(ui, "Сгенерировать ключ", "ssh_gen_key").clicked()
-                        {
-                            self.generate_key();
-                            *changed = true;
-                        }
-                    });
+                    if text_button(ui, "Сгенерировать ключ", "ssh_gen_key").clicked()
+                    {
+                        self.generate_key();
+                        *changed = true;
+                    }
                     if !self.generated_pubkey.is_empty() {
                         ui.add_space(6.0);
                         ui.add(
@@ -292,7 +297,6 @@ impl CastApp {
                             .truncate(),
                         );
                     }
-                    ui.add_space(6.0);
                     egui::CollapsingHeader::new("Расширенные")
                         .default_open(false)
                         .show(ui, |ui| {
@@ -303,14 +307,12 @@ impl CastApp {
                                 &mut self.config.ssh.auto_connect,
                                 "ssh_auto_connect",
                             );
-                            ui.add_space(6.0);
                             *changed |= toggle_row(
                                 ui,
                                 "Переподключать",
                                 &mut self.config.ssh.reconnect,
                                 "ssh_reconnect",
                             );
-                            ui.add_space(6.0);
                             *changed |= toggle_row(
                                 ui,
                                 "Внешний IP",

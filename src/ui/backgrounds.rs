@@ -1,3 +1,4 @@
+use super::motion::WindowMotion;
 use super::nebula::{NebulaBackground, NebulaFrame};
 use super::theme::{lerp_color, rounded_clips, rounded_mask};
 use super::*;
@@ -11,11 +12,13 @@ pub struct HorizonFrame {
     pub flash: f32,
     pub dt: f32,
     pub time: f32,
+    pub vel: Vec2,
 }
 
 pub struct Backgrounds {
     horizon: HorizonBackground,
     nebula: NebulaBackground,
+    pub(crate) motion: WindowMotion,
 }
 
 struct HorizonBackground {
@@ -33,6 +36,7 @@ impl Backgrounds {
                 colors: [Color32::from_rgb(56, 170, 235); 24],
             },
             nebula: NebulaBackground::new(context),
+            motion: WindowMotion::new(),
         }
     }
 
@@ -73,6 +77,9 @@ impl Backgrounds {
             } else {
                 breath
             };
+            let slosh = (frame.vel.y * 0.0015).clamp(-0.05, 0.05)
+                + (frame.vel.x * 0.001).clamp(-0.04, 0.04) * center_w;
+            let target = (target + slosh).clamp(0.05, 0.88);
             let k = if target > horizon.smooth[index] {
                 0.35
             } else {
@@ -190,6 +197,7 @@ impl CastApp {
         let bands = self.wave_levels;
         let noise_id = self.liquid.noise_id();
         let level = self.current_level;
+        let vel = self.backgrounds.motion.vel;
         let recording = matches!(self.status, Status::Recording);
         let busy = matches!(self.status, Status::Busy(_));
         self.backgrounds.draw_horizon(
@@ -205,6 +213,7 @@ impl CastApp {
                 flash,
                 dt,
                 time,
+                vel,
             },
             noise_id,
         );
@@ -228,6 +237,7 @@ impl CastApp {
             0.0
         };
         let noise_id = self.liquid.noise_id();
+        let vel = self.backgrounds.motion.vel;
         let recording = matches!(self.status, Status::Recording);
         let busy = matches!(self.status, Status::Busy(_));
         self.backgrounds.draw_nebula(
@@ -238,6 +248,7 @@ impl CastApp {
                 recording,
                 busy,
                 flash,
+                vel,
             },
             noise_id,
         );

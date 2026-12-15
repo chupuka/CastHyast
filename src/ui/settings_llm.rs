@@ -19,6 +19,7 @@ impl CastApp {
                 None,
                 &mut self.field_ids[3],
                 "llm_url",
+                LABEL_W,
             );
             ui.add_space(6.0);
             *changed |= glass_input(
@@ -30,6 +31,7 @@ impl CastApp {
                 Some(&mut self.show_llm_key),
                 &mut self.field_ids[4],
                 "llm_eye",
+                LABEL_W,
             );
             ui.add_space(6.0);
             *changed |= glass_input(
@@ -41,6 +43,7 @@ impl CastApp {
                 None,
                 &mut self.field_ids[5],
                 "llm_model",
+                LABEL_W,
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

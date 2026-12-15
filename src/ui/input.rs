@@ -42,6 +42,7 @@ pub fn glass_input(
     mut show: Option<&mut bool>,
     slot: &mut Option<egui::Id>,
     salt: &str,
+    label_w: f32,
 ) -> bool {
     let mut changed = false;
     let total_w = ui.available_width();
@@ -51,7 +52,7 @@ pub fn glass_input(
         |ui| {
             ui.set_width(total_w);
             ui.set_max_width(total_w);
-            row_label(ui, label);
+            row_label_w(ui, label, label_w);
             ui.add_space(6.0);
             let visible_now = show.as_ref().map(|flag| **flag).unwrap_or(false);
             let right_pad = if show.is_some() { 50.0 } else { 28.0 };

@@ -14,6 +14,7 @@ impl CastApp {
                 None,
                 &mut self.field_ids[7],
                 "github_repo_field",
+                LABEL_W,
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {

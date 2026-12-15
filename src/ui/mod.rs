@@ -4,6 +4,7 @@ pub mod effects;
 pub mod header;
 pub mod icons;
 pub mod input;
+pub mod motion;
 pub mod nebula;
 pub mod settings;
 pub mod settings_llm;
@@ -214,7 +215,7 @@ impl eframe::App for CastApp {
         let tab_target = match self.settings_tab {
             0 => 362.0,
             1 => 404.0,
-            _ => 796.0,
+            _ => 680.0,
         };
         let tab_h = context.animate_value_with_time(egui::Id::unique("tab_h"), tab_target, 0.25);
         let theme_def = theme_for_id(&self.config.theme);
@@ -273,9 +274,20 @@ impl eframe::App for CastApp {
                             let outer_size = window.outer_size();
                             let scale = window.scale_factor() as f32;
                             if scale > 0.0 {
+                                let cur_x = outer.x as f32 / scale;
+                                let cur_top = outer.y as f32 / scale;
+                                let cur_bottom = cur_top + outer_size.height as f32 / scale;
+                                let monitor = context
+                                    .input(|input| input.viewport().monitor_size)
+                                    .unwrap_or(Vec2::new(1024.0, 768.0));
+                                let new_y = if cur_top > monitor.y * 0.5 {
+                                    cur_bottom - size.y
+                                } else {
+                                    cur_top
+                                };
                                 let position = egui::pos2(
-                                    outer.x as f32 / scale,
-                                    (outer.y as f32 + outer_size.height as f32) / scale - size.y,
+                                    cur_x.clamp(12.0, (monitor.x - size.x - 12.0).max(12.0)),
+                                    new_y.clamp(12.0, (monitor.y - size.y - 12.0).max(12.0)),
                                 );
                                 context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                                     position,

@@ -43,6 +43,7 @@ impl CastApp {
             };
             let anim_primary = self.anim_primary;
             let anim_secondary = self.anim_secondary;
+            let vel = self.backgrounds.motion.vel;
             self.liquid.draw(
                 ui,
                 rect,
@@ -53,6 +54,7 @@ impl CastApp {
                     recording: matches!(self.status, Status::Recording),
                     recognizing: matches!(self.status, Status::Busy(_)),
                     flash,
+                    vel,
                 },
             );
         }
@@ -97,6 +99,9 @@ impl CastApp {
         );
         let glow_time = ui.ctx().input(|input| input.time) as f32;
         self.draw_border_glow(&painter, rect, glow_time);
+        self.backgrounds
+            .motion
+            .draw_ripple(&painter, rect, Instant::now());
     }
 
     pub(crate) fn draw_border_glow(&mut self, painter: &egui::Painter, rect: Rect, time: f32) {

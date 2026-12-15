@@ -8,6 +8,7 @@ pub struct NebulaFrame {
     pub recording: bool,
     pub busy: bool,
     pub flash: f32,
+    pub vel: Vec2,
 }
 
 pub(crate) struct NebulaBackground {
@@ -107,6 +108,8 @@ impl NebulaBackground {
         let env = self.envelope;
         let t = self.flow_time;
         let spread = 0.45 + 0.85 * env;
+        let slosh_x = (frame.vel.x * 0.0009).clamp(-0.05, 0.05);
+        let slosh_y = (frame.vel.y * 0.0009).clamp(-0.05, 0.05);
         let bright = if frame.recording {
             0.30 + 0.45 * env
         } else if frame.busy {
@@ -127,24 +130,24 @@ impl NebulaBackground {
         let ry = rx * 0.78;
         let fields: [(f32, f32, f32, f32, Color32, f32); 3] = [
             (
-                0.5 + (t * 0.31).sin() * 0.16 * spread,
-                0.5 + (t * 0.23 + 1.3).cos() * 0.13 * spread,
+                0.5 + slosh_x + (t * 0.31).sin() * 0.16 * spread,
+                0.5 + slosh_y + (t * 0.23 + 1.3).cos() * 0.13 * spread,
                 rx,
                 ry,
                 Color32::from_rgb(79, 70, 229),
                 bright,
             ),
             (
-                0.5 + (t * 0.27 + 2.1).cos() * 0.20 * spread,
-                0.5 + (t * 0.37 + 0.6).sin() * 0.15 * spread,
+                0.5 + slosh_x + (t * 0.27 + 2.1).cos() * 0.20 * spread,
+                0.5 + slosh_y + (t * 0.37 + 0.6).sin() * 0.15 * spread,
                 rx * 0.85,
                 ry * 0.85,
                 Color32::from_rgb(14, 165, 233),
                 bright * 0.85,
             ),
             (
-                0.5 + (t * 0.19 + 4.0).sin() * 0.18 * spread,
-                0.5 + (t * 0.43 + 0.7).sin() * 0.16 * spread,
+                0.5 + slosh_x + (t * 0.19 + 4.0).sin() * 0.18 * spread,
+                0.5 + slosh_y + (t * 0.43 + 0.7).sin() * 0.16 * spread,
                 rx * 0.72,
                 ry * 0.72,
                 third,

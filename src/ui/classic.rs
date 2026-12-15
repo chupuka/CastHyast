@@ -52,13 +52,15 @@ impl CastApp {
         let height = rect.height();
         let center = rect.center();
         let t = self.bg_phase;
+        let slosh = self.backgrounds.motion.vel * 1.6;
         let blobs: [(Pos2, f32, Color32, f32); 4] = [
             (
                 center
                     + egui::vec2(
                         (t * 0.21).sin() * width * 0.30,
                         (t * 0.17 + 1.7).cos() * height * 0.34,
-                    ),
+                    )
+                    + slosh * 0.9,
                 width * 0.62 * (1.0 + 0.08 * (t * 0.4).sin()),
                 self.blob_colors[0],
                 self.blob_strength[0],
@@ -68,7 +70,8 @@ impl CastApp {
                     + egui::vec2(
                         (t * 0.16 + 2.4).cos() * width * 0.32,
                         (t * 0.24 + 0.6).sin() * height * 0.36,
-                    ),
+                    )
+                    + slosh * 0.65,
                 width * 0.55,
                 self.blob_colors[1],
                 self.blob_strength[1],
@@ -78,12 +81,18 @@ impl CastApp {
                     + egui::vec2(
                         (t * 0.12 + 4.2).sin() * width * 0.24,
                         (t * 0.29 + 2.9).cos() * height * 0.28,
-                    ),
+                    )
+                    + slosh * 0.4,
                 width * 0.48,
                 self.blob_colors[2],
                 self.blob_strength[2],
             ),
-            (center, width * 0.72, Color32::from_rgb(16, 185, 129), flash),
+            (
+                center + slosh * 0.5,
+                width * 0.72,
+                Color32::from_rgb(16, 185, 129),
+                flash,
+            ),
         ];
         let step = if rect.area() > 250_000.0 { 12.0 } else { 6.0 };
         let cols = ((width / step).ceil() as usize + 1).max(2);
