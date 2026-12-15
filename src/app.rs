@@ -3,9 +3,7 @@ use crate::audio::{list_input_devices, Recorder};
 use crate::config::{Config, ProxyMode, RecordMode};
 use crate::platform::{self, TrayAction};
 use crate::ui::*;
-use egui::{
-    Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use global_hotkey::HotKeyState;
 use std::fmt::Write as _;
 use std::sync::mpsc;
@@ -23,6 +21,7 @@ enum Status {
 enum UpdateEvent {
     CheckDone(Result<Option<(String, String)>, String>),
     DownloadDone(Result<String, String>),
+    DownloadProgress(f32),
 }
 
 pub struct CastApp {
@@ -47,17 +46,17 @@ pub struct CastApp {
     woke_for_recording: bool,
     show_rx: Option<mpsc::Receiver<()>>,
     instance_rx: Option<mpsc::Receiver<()>>,
-    noise: Option<TextureHandle>,
+    liquid: LiquidBackground,
+    theme_primary: Color32,
+    theme_secondary: Color32,
+    theme_eq: Color32,
     wave_levels: [f32; 36],
     wave_vel: [f32; 36],
     shock_started_at: Option<Instant>,
     shimmer_started_at: Option<Instant>,
     current_level: f32,
-    bg_phase: f32,
     frame_dt: f32,
     last_frame: Option<Instant>,
-    blob_colors: [Color32; 3],
-    blob_strength: [f32; 3],
     last_polled_pos: Option<Pos2>,
     expected_pos: Option<Pos2>,
     pending_pos: Option<Pos2>,
@@ -72,7 +71,10 @@ pub struct CastApp {
     update_rx: Option<tokio::sync::mpsc::Receiver<UpdateEvent>>,
     update_version: Option<String>,
     update_url: Option<String>,
-    update_status: String,
+    update_badge_kind: u8,
+    update_badge_at: Option<Instant>,
+    update_badge_text: String,
+    update_progress: f32,
     update_checking: bool,
     update_downloading: bool,
     status_hash: u64,
@@ -120,6 +122,7 @@ impl CastApp {
             .expect("Не удалось создать асинхронный рантайм");
         let ssh_port_text = config.ssh.ssh_port.to_string();
         let local_port_text = config.ssh.local_port.to_string();
+        let initial_theme = theme_for_id(&config.theme);
         let mut app = Self {
             config,
             watcher,
@@ -142,21 +145,17 @@ impl CastApp {
             woke_for_recording: false,
             show_rx: None,
             instance_rx: platform::take_show_receiver(),
-            noise: Some(make_noise(&creation.egui_ctx)),
+            liquid: LiquidBackground::new(&creation.egui_ctx),
+            theme_primary: initial_theme.primary,
+            theme_secondary: initial_theme.secondary,
+            theme_eq: initial_theme.eq,
             wave_levels: [0.08; 36],
             wave_vel: [0.0; 36],
             shock_started_at: None,
             shimmer_started_at: None,
             current_level: 0.0,
-            bg_phase: 0.0,
             frame_dt: 0.016,
             last_frame: None,
-            blob_colors: [
-                Color32::from_rgb(59, 47, 99),
-                Color32::from_rgb(30, 78, 95),
-                Color32::from_rgb(74, 37, 69),
-            ],
-            blob_strength: [0.55, 0.5, 0.42],
             last_polled_pos: None,
             expected_pos: None,
             pending_pos: None,
@@ -171,7 +170,10 @@ impl CastApp {
             update_rx: None,
             update_version: None,
             update_url: None,
-            update_status: String::new(),
+            update_badge_kind: 0,
+            update_badge_at: None,
+            update_badge_text: String::new(),
+            update_progress: 0.0,
             update_checking: false,
             update_downloading: false,
             status_hash: 0,
@@ -257,16 +259,28 @@ impl CastApp {
         self.status = Status::Idle;
     }
 
+    fn show_update_badge(&mut self, kind: u8, text: String) {
+        self.update_badge_kind = kind;
+        self.update_badge_text = text;
+        self.update_badge_at = Some(Instant::now());
+    }
+
+    fn clear_update_badge(&mut self) {
+        self.update_badge_kind = 0;
+        self.update_badge_text.clear();
+        self.update_badge_at = None;
+    }
+
     fn spawn_update_check(&mut self) {
         if self.update_checking {
             return;
         }
         if self.config.github_repo.trim().is_empty() {
-            self.update_status = "Задайте репозиторий GitHub".to_string();
+            self.show_update_badge(3, "Задайте репозиторий GitHub".to_string());
             return;
         }
         self.update_checking = true;
-        self.update_status = "Проверяю обновления...".to_string();
+        self.clear_update_badge();
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         self.update_rx = Some(receiver);
         let config = self.config.clone();
@@ -284,12 +298,26 @@ impl CastApp {
             return;
         };
         self.update_downloading = true;
-        self.update_status = "Скачиваю обновление...".to_string();
+        self.update_progress = 0.0;
+        self.clear_update_badge();
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         self.update_rx = Some(receiver);
         let config = self.config.clone();
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(16);
+        let progress_sender = sender.clone();
         self.runtime.spawn(async move {
-            let mapped = api::download_release(&config, &url)
+            while let Some(progress) = progress_rx.recv().await {
+                if progress_sender
+                    .send(UpdateEvent::DownloadProgress(progress))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.runtime.spawn(async move {
+            let mapped = api::download_release(&config, &url, &progress_tx)
                 .await
                 .map(|path| path.display().to_string());
             let _ = sender.send(UpdateEvent::DownloadDone(mapped)).await;
@@ -306,23 +334,29 @@ impl CastApp {
                     self.update_checking = false;
                     self.update_version = Some(version.clone());
                     self.update_url = Some(url);
-                    self.update_status = format!("Доступна версия v{version}");
+                    self.clear_update_badge();
                 }
                 UpdateEvent::CheckDone(Ok(None)) => {
                     self.update_checking = false;
-                    self.update_status = "Установлена последняя версия".to_string();
+                    self.show_update_badge(1, "Актуально".to_string());
                 }
                 UpdateEvent::CheckDone(Err(error)) => {
                     self.update_checking = false;
-                    self.update_status = format!("Ошибка проверки: {error}");
+                    let kind = update_error_kind(&error);
+                    self.show_update_badge(kind, error);
+                }
+                UpdateEvent::DownloadProgress(progress) => {
+                    self.update_progress = progress.clamp(0.0, 1.0);
                 }
                 UpdateEvent::DownloadDone(Ok(path)) => {
                     self.update_downloading = false;
+                    self.update_progress = 0.0;
                     self.install_update(&path, context);
                 }
                 UpdateEvent::DownloadDone(Err(error)) => {
                     self.update_downloading = false;
-                    self.update_status = format!("Ошибка загрузки: {error}");
+                    let kind = update_error_kind(&error);
+                    self.show_update_badge(kind, format!("Ошибка загрузки: {error}"));
                 }
             }
         }
@@ -332,18 +366,18 @@ impl CastApp {
     fn install_update(&mut self, downloaded: &str, context: &egui::Context) {
         self.config.save();
         let Ok(current) = std::env::current_exe() else {
-            self.update_status = "Не удалось найти исполняемый файл".to_string();
+            self.show_update_badge(3, "Не удалось найти исполняемый файл".to_string());
             return;
         };
         let old_path = std::path::PathBuf::from(format!("{}.old", current.display()));
         let _ = std::fs::remove_file(&old_path);
         if let Err(error) = std::fs::rename(&current, &old_path) {
-            self.update_status = format!("Не удалось заменить файл: {error}");
+            self.show_update_badge(2, format!("Не удалось заменить файл: {error}"));
             return;
         }
         if let Err(error) = std::fs::copy(downloaded, &current) {
             let _ = std::fs::rename(&old_path, &current);
-            self.update_status = format!("Не удалось установить обновление: {error}");
+            self.show_update_badge(2, format!("Не удалось установить обновление: {error}"));
             return;
         }
         let _ = std::fs::remove_file(downloaded);
@@ -354,7 +388,7 @@ impl CastApp {
                 std::process::exit(0);
             }
             Err(error) => {
-                self.update_status = format!("Не удалось запустить обновление: {error}");
+                self.show_update_badge(2, format!("Не удалось запустить обновление: {error}"));
             }
         }
     }
@@ -826,12 +860,6 @@ impl CastApp {
             .unwrap_or(0.016);
         self.last_frame = Some(now);
         self.frame_dt = dt;
-        let speed = match &self.status {
-            Status::Busy(_) => 2.1,
-            Status::Recording => 1.35,
-            _ => 0.65,
-        };
-        self.bg_phase += dt * speed;
         let level_target = if matches!(self.status, Status::Recording) {
             self.recorder.level()
         } else {
@@ -843,14 +871,6 @@ impl CastApp {
             0.14
         };
         self.current_level += (level_target - self.current_level) * level_k;
-        let (target_colors, target_strength) = blob_targets(&self.status, self.current_level);
-        let color_k = 1.0 - (-dt * 3.0).exp();
-        for index in 0..3 {
-            self.blob_colors[index] =
-                lerp_color(self.blob_colors[index], target_colors[index], color_k);
-            self.blob_strength[index] +=
-                (target_strength[index] - self.blob_strength[index]) * color_k;
-        }
         let flash = if matches!(self.status, Status::Done) {
             self.done_at
                 .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
@@ -858,127 +878,21 @@ impl CastApp {
         } else {
             0.0
         };
-        let width = rect.width();
-        let height = rect.height();
-        let center = rect.center();
-        let t = self.bg_phase;
-        let blobs: [(Pos2, f32, Color32, f32); 4] = [
-            (
-                center
-                    + egui::vec2(
-                        (t * 0.21).sin() * width * 0.30,
-                        (t * 0.17 + 1.7).cos() * height * 0.34,
-                    ),
-                width * 0.62 * (1.0 + 0.08 * (t * 0.4).sin()),
-                self.blob_colors[0],
-                self.blob_strength[0],
-            ),
-            (
-                center
-                    + egui::vec2(
-                        (t * 0.16 + 2.4).cos() * width * 0.32,
-                        (t * 0.24 + 0.6).sin() * height * 0.36,
-                    ),
-                width * 0.55,
-                self.blob_colors[1],
-                self.blob_strength[1],
-            ),
-            (
-                center
-                    + egui::vec2(
-                        (t * 0.12 + 4.2).sin() * width * 0.24,
-                        (t * 0.29 + 2.9).cos() * height * 0.28,
-                    ),
-                width * 0.48,
-                self.blob_colors[2],
-                self.blob_strength[2],
-            ),
-            (center, width * 0.72, Color32::from_rgb(16, 185, 129), flash),
-        ];
-        let step = if rect.area() > 250_000.0 { 12.0 } else { 6.0 };
-        let cols = ((width / step).ceil() as usize + 1).max(2);
-        let rows = ((height / step).ceil() as usize + 1).max(2);
-        let mut mesh = egui::epaint::Mesh {
-            indices: Vec::with_capacity((cols - 1) * (rows - 1) * 6),
-            vertices: Vec::with_capacity(cols * rows),
-            texture_id: egui::TextureId::default(),
-        };
-        for row in 0..rows {
-            let py = if row == rows - 1 {
-                rect.bottom()
-            } else {
-                rect.top() + row as f32 * step
-            };
-            for col in 0..cols {
-                let px = if col == cols - 1 {
-                    rect.right()
-                } else {
-                    rect.left() + col as f32 * step
-                };
-                let point = egui::pos2(px, py);
-                let vertical = 1.0 - ((py - rect.top()) / height.max(1.0)).clamp(0.0, 1.0);
-                let mut r = 17.0 + 5.0 * vertical;
-                let mut g = 17.0 + 5.0 * vertical;
-                let mut b = 19.0 + 7.0 * vertical;
-                for (blob_center, radius, color, strength) in &blobs {
-                    if *strength <= 0.001 {
-                        continue;
-                    }
-                    let dx = px - blob_center.x;
-                    let dy = py - blob_center.y;
-                    let d2 = (dx * dx + dy * dy) / (radius * radius).max(1.0);
-                    if d2 > 4.0 {
-                        continue;
-                    }
-                    let falloff = (-3.0 * d2).exp() * strength;
-                    r += color.r() as f32 * falloff;
-                    g += color.g() as f32 * falloff;
-                    b += color.b() as f32 * falloff;
-                }
-                let mask = rounded_mask(point, rect, 16.0);
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: point,
-                    uv: Pos2::ZERO,
-                    color: Color32::from_rgba_unmultiplied(
-                        r.clamp(0.0, 255.0) as u8,
-                        g.clamp(0.0, 255.0) as u8,
-                        b.clamp(0.0, 255.0) as u8,
-                        (255.0 * mask) as u8,
-                    ),
-                });
-            }
-        }
-        for row in 0..rows - 1 {
-            for col in 0..cols - 1 {
-                let a = (row * cols + col) as u32;
-                let b_index = a + 1;
-                let c = a + cols as u32;
-                let d = c + 1;
-                mesh.indices
-                    .extend_from_slice(&[a, b_index, c, b_index, d, c]);
-            }
-        }
+        let theme_primary = self.theme_primary;
+        let theme_secondary = self.theme_secondary;
+        self.liquid.draw(
+            ui,
+            rect,
+            theme_primary,
+            theme_secondary,
+            LiquidFrame {
+                level: self.current_level,
+                recording: matches!(self.status, Status::Recording),
+                recognizing: matches!(self.status, Status::Busy(_)),
+                flash,
+            },
+        );
         let painter = ui.painter().clone();
-        painter.add(mesh);
-        if let Some(noise) = &self.noise {
-            let uv = Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
-            );
-            let clips = [
-                rect.shrink(16.0),
-                Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 16.0)),
-                Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 16.0), rect.max),
-                Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 16.0, rect.max.y)),
-                Rect::from_min_max(egui::pos2(rect.max.x - 16.0, rect.min.y), rect.max),
-            ];
-            for clip in clips {
-                painter
-                    .clone()
-                    .with_clip_rect(clip)
-                    .image(noise.id(), rect, uv, Color32::WHITE);
-            }
-        }
         self.draw_shockwave(&painter, rect);
         self.draw_shimmer(&painter, rect);
         painter.rect_stroke(
@@ -1301,30 +1215,30 @@ impl CastApp {
         if self.update_version.is_some() {
             ui.add_space(8.0);
             let downloading = self.update_downloading;
-            let mut clicked = false;
-            if downloading {
-                ui.horizontal(|ui| {
-                    if update_button(ui, "Скачиваю обновление...", "update_badge").clicked()
-                    {
-                        clicked = true;
-                    }
-                });
+            let label = if downloading {
+                "Скачиваю обновление...".to_string()
             } else {
-                self.scratch.clear();
-                let _ = write!(
-                    self.scratch,
+                format!(
                     "Обновить до v{}",
                     self.update_version.as_deref().unwrap_or("")
-                );
-                let label = self.scratch.as_str();
-                ui.horizontal(|ui| {
-                    if update_button(ui, label, "update_badge").clicked() {
-                        clicked = true;
-                    }
-                });
-            }
-            if clicked {
-                self.start_download();
+                )
+            };
+            ui.horizontal(|ui| {
+                if update_action_button(
+                    ui,
+                    &label,
+                    "update_badge",
+                    true,
+                    downloading,
+                    self.update_progress,
+                )
+                .clicked()
+                {
+                    self.start_download();
+                }
+            });
+            if downloading {
+                ui.ctx().request_repaint();
             }
         }
         if self.show_settings {
@@ -1445,37 +1359,24 @@ impl CastApp {
             let height = (3.0 + level * 30.0).min(rect.height());
             let x = rect.left() + spacing * index as f32 + (spacing - bar_width) / 2.0;
             let center_factor = 1.0 - edge_pos.abs() * 0.45;
+            let theme_pair = lerp_color(self.theme_secondary, self.theme_eq, center_factor);
             let color = match &self.status {
                 Status::Recording => lerp_color(
-                    Color32::from_rgb(190, 60, 70),
-                    Color32::from_rgb(255, 176, 84),
-                    center_factor,
+                    theme_pair,
+                    lerp_color(
+                        Color32::from_rgb(190, 60, 70),
+                        Color32::from_rgb(255, 176, 84),
+                        center_factor,
+                    ),
+                    0.55,
                 ),
                 Status::Busy(_) => {
                     let shimmer =
                         0.55 + 0.45 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin());
-                    scaled_alpha(
-                        lerp_color(
-                            Color32::from_rgb(70, 60, 190),
-                            Color32::from_rgb(80, 190, 235),
-                            center_factor,
-                        ),
-                        shimmer,
-                    )
+                    scaled_alpha(theme_pair, shimmer)
                 }
-                Status::Done => lerp_color(
-                    Color32::from_rgb(24, 120, 96),
-                    Color32::from_rgb(80, 220, 180),
-                    center_factor,
-                ),
-                _ => scaled_alpha(
-                    lerp_color(
-                        Color32::from_rgb(95, 115, 170),
-                        Color32::from_rgb(165, 185, 235),
-                        center_factor,
-                    ),
-                    0.45,
-                ),
+                Status::Done => theme_pair,
+                _ => scaled_alpha(theme_pair, 0.45),
             };
             let glow_alpha = ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
             let glow_color =
@@ -1510,7 +1411,9 @@ impl CastApp {
         segmented_control(ui, &mut self.settings_tab);
         ui.add_space(10.0);
         let mut changed = false;
-        egui::ScrollArea::vertical().max_height((ui.available_height() - 44.0).max(120.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        let settings_width = ui.available_width();
+        egui::ScrollArea::vertical().max_width(settings_width).max_height((ui.available_height() - 44.0).max(120.0)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.set_width(settings_width);
         match self.settings_tab {
             0 => {
                 section_card(ui, |ui| {
@@ -1554,6 +1457,19 @@ impl CastApp {
             }
             _ => {
                 section_card(ui, |ui| {
+                    row_label(ui, "Тема");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for theme in THEMES {
+                            if theme_chip(ui, &theme, self.config.theme == theme.id).clicked() {
+                                self.config.theme = theme.id.to_string();
+                                changed = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
                     changed |= toggle_row(ui, "Автовставка", &mut self.config.auto_insert, "insert_toggle");
                     ui.add_space(6.0);
                     changed |= toggle_row(ui, "В трей при закрытии окна", &mut self.config.close_to_tray, "close_tray_toggle");
@@ -1780,13 +1696,51 @@ impl CastApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add_space(LABEL_W + 6.0);
-                        let button_label = if self.update_downloading { "Скачиваю..." } else if self.update_version.is_some() { "Скачать обновление" } else { "Проверить обновления" };
-                        if text_button(ui, button_label, "update_check_btn").clicked() {
-                            if self.update_version.is_some() { self.start_download(); } else { self.spawn_update_check(); }
+                        let downloading = self.update_downloading;
+                        let checking = self.update_checking;
+                        let label = if downloading {
+                            "Скачиваю...".to_string()
+                        } else if let Some(version) = &self.update_version {
+                            format!("Обновить до v{version}")
+                        } else if checking {
+                            "Проверяю...".to_string()
+                        } else {
+                            "Проверить обновления".to_string()
+                        };
+                        let has_version = self.update_version.is_some();
+                        let button = update_action_button(ui, &label, "update_check_btn", has_version || downloading, downloading, self.update_progress);
+                        let kind = self.update_badge_kind;
+                        let duration: f32 = if kind == 1 { 3.5 } else { 4.0 };
+                        let elapsed = self.update_badge_at.map(|at| at.elapsed().as_secs_f32()).unwrap_or(f32::MAX);
+                        let visible = kind != 0 && elapsed < (duration - 0.25).max(0.0);
+                        let fade = ui.ctx().animate_bool_with_time(egui::Id::unique("update_badge_fade"), visible, 0.25);
+                        let (slot, slot_response) = ui.allocate_exact_size(Vec2::new(112.0, 26.0), Sense::hover());
+                        if fade > 0.01 && kind != 0 {
+                            let badge_rect = slot.translate(Vec2::new((1.0 - fade) * 4.0, 0.0)).shrink((1.0 - fade) * 2.0);
+                            let (badge_label, ok) = match kind {
+                                1 => ("Актуально", true),
+                                3 => ("Не найдено", false),
+                                _ => ("Ошибка сети", false),
+                            };
+                            status_badge(ui.painter(), badge_rect, ok, badge_label, fade);
+                            if kind != 1 {
+                                let _ = slot_response.on_hover_text(self.update_badge_text.as_str());
+                            }
+                        } else if !checking && fade <= 0.01 {
+                            ui.painter().text(
+                                egui::pos2(slot.left() + 2.0, slot.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!("v{}", env!("CARGO_PKG_VERSION")),
+                                FontId::proportional(12.0),
+                                Color32::from_gray(130),
+                            );
                         }
-                        ui.add_space(6.0);
-                        let status_text = if self.update_status.is_empty() { format!("v{}", env!("CARGO_PKG_VERSION")) } else { format!("v{} · {}", env!("CARGO_PKG_VERSION"), self.update_status) };
-                        ui.add(egui::Label::new(RichText::new(status_text).size(12.0).color(Color32::from_gray(170))).truncate());
+                        if button.clicked() {
+                            if has_version { self.start_download(); } else { self.spawn_update_check(); }
+                        }
+                        if downloading {
+                            ui.ctx().request_repaint();
+                        }
                     });
                 });
             }
@@ -1814,7 +1768,7 @@ impl CastApp {
                 );
             } else {
                 ui.label(
-                    RichText::new("CastHyast 0.1.0")
+                    RichText::new(format!("CastHyast {}", env!("CARGO_PKG_VERSION")))
                         .size(11.0)
                         .color(Color32::from_gray(130)),
                 );
@@ -1947,6 +1901,21 @@ impl eframe::App for CastApp {
             _ => 738.0,
         };
         let tab_h = context.animate_value_with_time(egui::Id::unique("tab_h"), tab_target, 0.25);
+        let theme_def = theme_for_id(&self.config.theme);
+        self.theme_primary = animate_color(
+            &context,
+            egui::Id::unique("theme_primary"),
+            theme_def.primary,
+        );
+        self.theme_secondary = animate_color(
+            &context,
+            egui::Id::unique("theme_secondary"),
+            theme_def.secondary,
+        );
+        self.theme_eq = animate_color(&context, egui::Id::unique("theme_eq"), theme_def.eq);
+        let theme_animating = self.theme_primary != theme_def.primary
+            || self.theme_secondary != theme_def.secondary
+            || self.theme_eq != theme_def.eq;
         let size = Vec2::new(
             440.0 + 20.0 * progress,
             108.0 + (tab_h - 108.0) * progress + update_extra * (1.0 - progress),
@@ -2004,22 +1973,16 @@ impl eframe::App for CastApp {
             }
         }
         let animating = (progress - settings_target).abs() > 0.002
-            || (update_extra - update_target).abs() > 0.5;
+            || (update_extra - update_target).abs() > 0.5
+            || theme_animating;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }
         let hovered = context.input(|input| input.pointer.interact_pos().is_some());
-        let done_flash = matches!(self.status, Status::Done)
-            && self
-                .done_at
-                .map(|at| at.elapsed() < Duration::from_secs(2))
-                .unwrap_or(false);
         let repaint_ms = if self.is_busy() || animating || hovered {
             16
-        } else if done_flash {
-            33
         } else {
-            50
+            33
         };
         if matches!(self.status, Status::Recording) {
             context.request_repaint();
@@ -2048,48 +2011,17 @@ impl eframe::App for CastApp {
     }
 }
 
-fn blob_targets(status: &Status, level: f32) -> ([Color32; 3], [f32; 3]) {
-    match status {
-        Status::Recording => (
-            [
-                Color32::from_rgb(159, 24, 52),
-                Color32::from_rgb(190, 110, 24),
-                Color32::from_rgb(140, 30, 80),
-            ],
-            [0.5 + level * 1.05, 0.45 + level * 0.85, 0.45 + level * 0.6],
-        ),
-        Status::Busy(_) => (
-            [
-                Color32::from_rgb(92, 32, 180),
-                Color32::from_rgb(32, 68, 190),
-                Color32::from_rgb(16, 120, 150),
-            ],
-            [0.7, 0.65, 0.55],
-        ),
-        Status::Done => (
-            [
-                Color32::from_rgb(59, 47, 99),
-                Color32::from_rgb(30, 78, 95),
-                Color32::from_rgb(74, 37, 69),
-            ],
-            [0.65, 0.55, 0.45],
-        ),
-        Status::Error(_) => (
-            [
-                Color32::from_rgb(120, 30, 40),
-                Color32::from_rgb(59, 47, 99),
-                Color32::from_rgb(74, 37, 69),
-            ],
-            [0.5, 0.4, 0.35],
-        ),
-        Status::Idle => (
-            [
-                Color32::from_rgb(59, 47, 99),
-                Color32::from_rgb(30, 78, 95),
-                Color32::from_rgb(74, 37, 69),
-            ],
-            [0.55, 0.5, 0.42],
-        ),
+fn update_error_kind(error: &str) -> u8 {
+    let lowered = error.to_lowercase();
+    if lowered.contains("404")
+        || lowered.contains("не найден")
+        || lowered.contains("нет файла")
+        || lowered.contains("репозитор")
+        || lowered.contains("not found")
+    {
+        3
+    } else {
+        2
     }
 }
 

@@ -303,9 +303,13 @@ pub async fn fetch_latest_release(config: &Config) -> Result<Option<(String, Str
     }
 }
 
-pub async fn download_release(config: &Config, url: &str) -> Result<PathBuf, String> {
+pub async fn download_release(
+    config: &Config,
+    url: &str,
+    progress: &tokio::sync::mpsc::Sender<f32>,
+) -> Result<PathBuf, String> {
     let client = build_client(config)?;
-    let response = client
+    let mut response = client
         .get(url)
         .header("User-Agent", "CastHyast")
         .send()
@@ -317,10 +321,19 @@ pub async fn download_release(config: &Config, url: &str) -> Result<PathBuf, Str
             response.status()
         ));
     }
-    let bytes = response
-        .bytes()
+    let total = response.content_length().unwrap_or(0);
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| format!("Не удалось скачать обновление: {e}"))?;
+        .map_err(|e| format!("Не удалось скачать обновление: {e}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        if total > 0 {
+            let _ = progress.try_send(bytes.len() as f32 / total as f32);
+        }
+    }
+    let _ = progress.try_send(1.0);
     let target = std::env::temp_dir().join("cast-hyast-update.exe");
     let write_target = target.clone();
     tokio::task::spawn_blocking(move || std::fs::write(&write_target, &bytes))

@@ -1,4 +1,5 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
+use std::time::{Duration, Instant};
 
 pub const C_TEXT: Color32 = Color32::from_rgb(240, 240, 245);
 pub const C_MUTE: Color32 = Color32::from_gray(165);
@@ -221,23 +222,6 @@ pub fn text_button_enabled(
         12.0,
         C_TEXT,
         enabled,
-    )
-}
-
-pub fn update_button(ui: &mut egui::Ui, label: &str, salt: &str) -> egui::Response {
-    let w = text_width(ui, label, 12.0) + 26.0;
-    glass_button(
-        ui,
-        salt,
-        BtnContent::Text(label),
-        Vec2::new(w, 26.0),
-        8,
-        false,
-        12,
-        true,
-        12.0,
-        Color32::from_rgb(235, 238, 255),
-        true,
     )
 }
 
@@ -526,6 +510,385 @@ pub fn text_width(ui: &egui::Ui, label: &str, size: f32) -> f32 {
         .x
 }
 
+#[derive(Clone, Copy)]
+pub struct ThemeDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub primary: Color32,
+    pub secondary: Color32,
+    pub eq: Color32,
+}
+
+pub const THEMES: [ThemeDef; 5] = [
+    ThemeDef {
+        id: "indigo",
+        name: "Индиго",
+        primary: Color32::from_rgb(124, 158, 255),
+        secondary: Color32::from_rgb(79, 70, 229),
+        eq: Color32::from_rgb(165, 180, 252),
+    },
+    ThemeDef {
+        id: "emerald",
+        name: "Изумруд",
+        primary: Color32::from_rgb(16, 185, 129),
+        secondary: Color32::from_rgb(13, 148, 136),
+        eq: Color32::from_rgb(110, 231, 183),
+    },
+    ThemeDef {
+        id: "sunset",
+        name: "Закат",
+        primary: Color32::from_rgb(244, 63, 94),
+        secondary: Color32::from_rgb(245, 158, 11),
+        eq: Color32::from_rgb(253, 164, 175),
+    },
+    ThemeDef {
+        id: "amethyst",
+        name: "Аметист",
+        primary: Color32::from_rgb(192, 132, 252),
+        secondary: Color32::from_rgb(126, 34, 206),
+        eq: Color32::from_rgb(216, 180, 254),
+    },
+    ThemeDef {
+        id: "mono",
+        name: "Монохром",
+        primary: Color32::from_rgb(161, 161, 170),
+        secondary: Color32::from_rgb(82, 82, 91),
+        eq: Color32::from_rgb(212, 212, 216),
+    },
+];
+
+pub fn theme_for_id(id: &str) -> ThemeDef {
+    THEMES
+        .iter()
+        .find(|theme| theme.id == id)
+        .copied()
+        .unwrap_or(THEMES[0])
+}
+
+pub fn animate_color(context: &egui::Context, id: egui::Id, target: Color32) -> Color32 {
+    let r = context.animate_value_with_time(id.with("r"), target.r() as f32, 0.4);
+    let g = context.animate_value_with_time(id.with("g"), target.g() as f32, 0.4);
+    let b = context.animate_value_with_time(id.with("b"), target.b() as f32, 0.4);
+    Color32::from_rgb(
+        r.clamp(0.0, 255.0) as u8,
+        g.clamp(0.0, 255.0) as u8,
+        b.clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub fn theme_chip(ui: &mut egui::Ui, theme: &ThemeDef, active: bool) -> egui::Response {
+    let width = text_width(ui, theme.name, 11.0) + 34.0;
+    let (response, rect) = glass_frame(
+        ui,
+        Vec2::new(width, 22.0),
+        6,
+        theme.id,
+        active,
+        12,
+        false,
+        true,
+    );
+    let painter = ui.painter();
+    let center = egui::pos2(rect.left() + 11.0, rect.center().y);
+    painter.circle_filled(center, 4.0, theme.primary);
+    painter.circle_filled(
+        center + Vec2::new(-1.2, -1.2),
+        1.4,
+        Color32::from_white_alpha(130),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 19.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        theme.name,
+        FontId::proportional(11.0),
+        if active { C_TEXT } else { C_MUTE },
+    );
+    response
+}
+
+pub fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f32, color: Color32) {
+    let steps = 22usize;
+    let start = time * 5.0 - std::f32::consts::FRAC_PI_2;
+    let span = 4.4f32;
+    for index in 0..steps {
+        let a0 = start + span * index as f32 / steps as f32;
+        let a1 = start + span * (index as f32 + 1.0) / steps as f32;
+        let fade = (index as f32 + 1.0) / steps as f32;
+        let alpha = (color.a() as f32 * fade) as u8;
+        painter.line_segment(
+            [
+                center + Vec2::new(a0.cos() * radius, a0.sin() * radius),
+                center + Vec2::new(a1.cos() * radius, a1.sin() * radius),
+            ],
+            Stroke::new(
+                1.5,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+            ),
+        );
+    }
+}
+
+pub fn update_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    salt: &str,
+    accent: bool,
+    downloading: bool,
+    progress: f32,
+) -> egui::Response {
+    let width = text_width(ui, label, 12.0) + 42.0;
+    let (response, rect) =
+        glass_frame(ui, Vec2::new(width, 26.0), 8, salt, false, 22, accent, true);
+    let painter = ui.painter().clone();
+    if downloading {
+        let fill_w = rect.width() * progress.clamp(0.0, 1.0);
+        let fill_rect =
+            Rect::from_min_max(rect.min, egui::pos2(rect.left() + fill_w, rect.bottom()));
+        painter.clone().with_clip_rect(rect).rect_filled(
+            fill_rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(129, 140, 248, 55),
+        );
+    }
+    let icon_center = egui::pos2(rect.left() + 14.0, rect.center().y);
+    let time = ui.ctx().input(|input| input.time) as f32;
+    if downloading {
+        draw_spinner(
+            &painter,
+            icon_center,
+            6.0,
+            time,
+            Color32::from_rgb(235, 238, 255),
+        );
+    } else {
+        draw_icon(
+            &painter,
+            Rect::from_center_size(icon_center, Vec2::new(16.0, 16.0)),
+            IconKind::TrayDown,
+            Color32::from_rgb(235, 238, 255),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        Color32::from_rgb(235, 238, 255),
+    );
+    response
+}
+
+pub fn status_badge(painter: &egui::Painter, rect: Rect, ok: bool, label: &str, fade: f32) {
+    let fade = fade.clamp(0.0, 1.0);
+    let (fill, stroke_color, text_color) = if ok {
+        (
+            Color32::from_rgba_unmultiplied(16, 185, 129, (30.0 * fade) as u8),
+            Color32::from_rgba_unmultiplied(16, 185, 129, (175.0 * fade) as u8),
+            Color32::from_rgba_unmultiplied(52, 224, 170, (255.0 * fade) as u8),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(244, 63, 94, (28.0 * fade) as u8),
+            Color32::from_rgba_unmultiplied(244, 63, 94, (170.0 * fade) as u8),
+            Color32::from_rgba_unmultiplied(253, 164, 175, (255.0 * fade) as u8),
+        )
+    };
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        CornerRadius::same(8),
+        Stroke::new(1.0, stroke_color),
+        egui::epaint::StrokeKind::Inside,
+    );
+    let center_y = rect.center().y;
+    let text_x = if ok {
+        let left = rect.left() + 8.0;
+        let points = [
+            egui::pos2(left, center_y + 0.5),
+            egui::pos2(left + 3.5, center_y + 3.5),
+            egui::pos2(left + 8.0, center_y - 3.0),
+        ];
+        painter.line_segment([points[0], points[1]], Stroke::new(1.6, text_color));
+        painter.line_segment([points[1], points[2]], Stroke::new(1.6, text_color));
+        rect.center().x + 6.0
+    } else {
+        rect.center().x
+    };
+    painter.text(
+        egui::pos2(text_x, center_y),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        text_color,
+    );
+}
+
+pub struct LiquidFrame {
+    pub level: f32,
+    pub recording: bool,
+    pub recognizing: bool,
+    pub flash: f32,
+}
+
+pub struct LiquidBackground {
+    texture: TextureHandle,
+    noise: TextureHandle,
+    pixels: Vec<Color32>,
+    flow_time: f32,
+    last_draw: Option<Instant>,
+    last_set: Option<Instant>,
+    sent_primary: Color32,
+    sent_secondary: Color32,
+}
+
+impl LiquidBackground {
+    pub fn new(context: &egui::Context) -> Self {
+        let image = egui::ColorImage::filled([64, 48], Color32::BLACK);
+        let texture = context.load_texture("liquid", image, egui::TextureOptions::LINEAR);
+        Self {
+            texture,
+            noise: make_noise(context),
+            pixels: vec![Color32::BLACK; 64 * 48],
+            flow_time: 0.0,
+            last_draw: None,
+            last_set: None,
+            sent_primary: Color32::BLACK,
+            sent_secondary: Color32::BLACK,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        primary: Color32,
+        secondary: Color32,
+        frame: LiquidFrame,
+    ) {
+        if rect.width() < 20.0 || rect.height() < 20.0 {
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_draw
+            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
+            .unwrap_or(0.016);
+        self.last_draw = Some(now);
+        let level = frame.level.clamp(0.0, 1.0);
+        let speed = if frame.recording {
+            1.0 + level * 2.2
+        } else if frame.recognizing {
+            1.35
+        } else {
+            1.0
+        };
+        self.flow_time += dt * speed;
+        let theme_changed = primary != self.sent_primary || secondary != self.sent_secondary;
+        let interval_ready = self
+            .last_set
+            .map(|at| now.duration_since(at) >= Duration::from_millis(33))
+            .unwrap_or(true);
+        if frame.recording
+            || frame.recognizing
+            || frame.flash > 0.01
+            || theme_changed
+            || interval_ready
+        {
+            self.rebuild(primary, secondary, &frame);
+            let image = egui::ColorImage::new([64, 48], self.pixels.clone());
+            self.texture.set(image, egui::TextureOptions::LINEAR);
+            self.last_set = Some(now);
+            self.sent_primary = primary;
+            self.sent_secondary = secondary;
+        }
+        let painter = ui.painter().clone();
+        let clips = rounded_clips(rect);
+        let full_uv = Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 1.0));
+        for clip in clips {
+            painter.clone().with_clip_rect(clip).image(
+                self.texture.id(),
+                rect,
+                full_uv,
+                Color32::WHITE,
+            );
+        }
+        let noise_uv = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
+        );
+        for clip in clips {
+            painter.clone().with_clip_rect(clip).image(
+                self.noise.id(),
+                rect,
+                noise_uv,
+                Color32::WHITE,
+            );
+        }
+    }
+
+    fn rebuild(&mut self, primary: Color32, secondary: Color32, frame: &LiquidFrame) {
+        let level = frame.level.clamp(0.0, 1.0);
+        let mut eff_primary = primary;
+        let mut eff_secondary = secondary;
+        if frame.recording {
+            let k = 0.30 + 0.35 * level;
+            eff_primary = lerp_color(primary, Color32::from_rgb(244, 63, 94), k);
+            eff_secondary = lerp_color(secondary, Color32::from_rgb(245, 158, 11), k);
+        }
+        let boost = if frame.recognizing { 1.3 } else { 1.0 };
+        let t = self.flow_time * 0.14;
+        let base = Color32::from_rgb(13, 14, 19);
+        for (index, pixel) in self.pixels.iter_mut().enumerate() {
+            let x = index % 64;
+            let y = index / 64;
+            let u = (x as f32 + 0.5) / 64.0;
+            let v = (y as f32 + 0.5) / 48.0;
+            let wx =
+                u + 0.16 * (v * 9.42 + t * 1.9).sin() + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
+            let wy =
+                v + 0.16 * (u * 8.17 - t * 1.6).cos() + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
+            let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
+            let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
+            let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
+            let i2 = smooth01(0.5 + 0.5 * field2).powf(1.4);
+            let mut col = lerp_color(base, eff_primary, (i1 * 0.30 * boost).clamp(0.0, 1.0));
+            col = lerp_color(col, eff_secondary, (i2 * 0.24 * boost).clamp(0.0, 1.0));
+            if frame.flash > 0.001 {
+                col = lerp_color(
+                    col,
+                    Color32::from_rgb(16, 185, 129),
+                    (frame.flash * 0.4).clamp(0.0, 1.0),
+                );
+            }
+            let dx = u - 0.5;
+            let dy = v - 0.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let vignette = 1.0 - 0.45 * smooth01((dist - 0.42) / 0.65);
+            *pixel = Color32::from_rgb(
+                (col.r() as f32 * vignette).clamp(0.0, 255.0) as u8,
+                (col.g() as f32 * vignette).clamp(0.0, 255.0) as u8,
+                (col.b() as f32 * vignette).clamp(0.0, 255.0) as u8,
+            );
+        }
+    }
+}
+
+fn smooth01(value: f32) -> f32 {
+    let value = value.clamp(0.0, 1.0);
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn rounded_clips(rect: Rect) -> [Rect; 5] {
+    [
+        rect.shrink(16.0),
+        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 16.0)),
+        Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 16.0), rect.max),
+        Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 16.0, rect.max.y)),
+        Rect::from_min_max(egui::pos2(rect.max.x - 16.0, rect.min.y), rect.max),
+    ]
+}
+
 pub fn make_noise(context: &egui::Context) -> TextureHandle {
     let mut pixels = Vec::with_capacity(128 * 128 * 4);
     let mut state: u32 = 0x2545_F491;
@@ -534,7 +897,7 @@ pub fn make_noise(context: &egui::Context) -> TextureHandle {
         state ^= state >> 17;
         state ^= state << 5;
         let value = if state % 100 < 55 { 235 } else { 16 };
-        let alpha = (6 + (state >> 8) % 5) as u8;
+        let alpha = (8 + (state >> 8) % 3) as u8;
         pixels.extend_from_slice(&[value, value, value, alpha]);
     }
     context.load_texture(
@@ -821,17 +1184,20 @@ pub fn reset_text_state(context: &egui::Context, id: egui::Id, char_count: usize
 }
 
 pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let width = ui.available_width();
-    let response = egui::Frame::NONE
-        .fill(Color32::from_black_alpha(85))
-        .stroke(Stroke::new(1.0, Color32::from_black_alpha(110)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width((width - 20.0).max(10.0));
-            add(ui)
-        });
-    let rect = response.response.rect;
+    let width = ui.available_width() - 4.0;
+    let response = ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        egui::Frame::NONE
+            .fill(Color32::from_black_alpha(85))
+            .stroke(Stroke::new(1.0, Color32::from_black_alpha(110)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width((width - 20.0).max(10.0));
+                add(ui)
+            })
+    });
+    let rect = response.inner.response.rect;
     ui.painter().line_segment(
         [
             egui::pos2(rect.left() + 12.0, rect.top() + 0.5),
@@ -839,7 +1205,7 @@ pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
         ],
         Stroke::new(1.0, Color32::from_white_alpha(20)),
     );
-    response.inner
+    response.inner.inner
 }
 
 pub fn section_caption(ui: &mut egui::Ui, text: &str) {
