@@ -260,7 +260,8 @@ pub fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool, salt: &str) 
         Vec2::new(ui.available_width(), FIELD_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            row_label(ui, label);
+            let label_w = (text_width(ui, label, 12.0) + 10.0).max(LABEL_W);
+            row_label_w(ui, label, label_w);
             ui.add_space(6.0);
             changed = glass_toggle(ui, value, salt);
         },
@@ -510,6 +511,81 @@ pub fn text_width(ui: &egui::Ui, label: &str, size: f32) -> f32 {
         .x
 }
 
+#[derive(Clone, Copy)]
+pub struct ThemeDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub primary: Color32,
+    pub secondary: Color32,
+    pub eq: Color32,
+}
+
+pub const THEMES: [ThemeDef; 2] = [
+    ThemeDef {
+        id: "classic",
+        name: "Классика",
+        primary: Color32::from_rgb(59, 47, 99),
+        secondary: Color32::from_rgb(30, 78, 95),
+        eq: Color32::from_rgb(165, 185, 235),
+    },
+    ThemeDef {
+        id: "liquid",
+        name: "Жидкость",
+        primary: Color32::from_rgb(124, 158, 255),
+        secondary: Color32::from_rgb(79, 70, 229),
+        eq: Color32::from_rgb(165, 180, 252),
+    },
+];
+
+pub fn theme_for_id(id: &str) -> ThemeDef {
+    THEMES
+        .iter()
+        .find(|theme| theme.id == id)
+        .copied()
+        .unwrap_or(THEMES[0])
+}
+
+pub fn animate_color(context: &egui::Context, id: egui::Id, target: Color32) -> Color32 {
+    let r = context.animate_value_with_time(id.with("r"), target.r() as f32, 0.4);
+    let g = context.animate_value_with_time(id.with("g"), target.g() as f32, 0.4);
+    let b = context.animate_value_with_time(id.with("b"), target.b() as f32, 0.4);
+    Color32::from_rgb(
+        r.clamp(0.0, 255.0) as u8,
+        g.clamp(0.0, 255.0) as u8,
+        b.clamp(0.0, 255.0) as u8,
+    )
+}
+
+pub fn theme_chip(ui: &mut egui::Ui, theme: &ThemeDef, active: bool) -> egui::Response {
+    let width = text_width(ui, theme.name, 11.0) + 34.0;
+    let (response, rect) = glass_frame(
+        ui,
+        Vec2::new(width, 22.0),
+        6,
+        theme.id,
+        active,
+        12,
+        false,
+        true,
+    );
+    let painter = ui.painter();
+    let center = egui::pos2(rect.left() + 11.0, rect.center().y);
+    painter.circle_filled(center, 4.0, theme.primary);
+    painter.circle_filled(
+        center + Vec2::new(-1.2, -1.2),
+        1.4,
+        Color32::from_white_alpha(130),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 19.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        theme.name,
+        FontId::proportional(11.0),
+        if active { C_TEXT } else { C_MUTE },
+    );
+    response
+}
+
 pub fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f32, color: Color32) {
     let steps = 22usize;
     let start = time * 5.0 - std::f32::consts::FRAC_PI_2;
@@ -659,6 +735,10 @@ impl LiquidBackground {
             sent_primary: Color32::BLACK,
             sent_secondary: Color32::BLACK,
         }
+    }
+
+    pub fn noise_id(&self) -> egui::TextureId {
+        self.noise.id()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -907,7 +987,11 @@ pub fn proxy_badge(ui: &mut egui::Ui) {
 }
 
 pub fn row_label(ui: &mut egui::Ui, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, FIELD_H), Sense::hover());
+    row_label_w(ui, label, LABEL_W);
+}
+
+pub fn row_label_w(ui: &mut egui::Ui, label: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, FIELD_H), Sense::hover());
     ui.painter().text(
         rect.left_center(),
         Align2::LEFT_CENTER,

@@ -50,13 +50,16 @@ pub struct CastApp {
     anim_primary: Color32,
     anim_secondary: Color32,
     anim_eq: Color32,
-    wave_levels: [f32; 32],
+    wave_levels: [f32; 36],
     wave_vel: [f32; 36],
     shock_started_at: Option<Instant>,
     shimmer_started_at: Option<Instant>,
     current_level: f32,
     frame_dt: f32,
     last_frame: Option<Instant>,
+    bg_phase: f32,
+    blob_colors: [Color32; 3],
+    blob_strength: [f32; 3],
     last_polled_pos: Option<Pos2>,
     expected_pos: Option<Pos2>,
     pending_pos: Option<Pos2>,
@@ -122,6 +125,7 @@ impl CastApp {
             .expect("Не удалось создать асинхронный рантайм");
         let ssh_port_text = config.ssh.ssh_port.to_string();
         let local_port_text = config.ssh.local_port.to_string();
+        let initial_theme = theme_for_id(&config.theme);
         let mut app = Self {
             config,
             watcher,
@@ -145,16 +149,23 @@ impl CastApp {
             show_rx: None,
             instance_rx: platform::take_show_receiver(),
             liquid: LiquidBackground::new(&creation.egui_ctx),
-            anim_primary: Color32::from_rgb(124, 158, 255),
-            anim_secondary: Color32::from_rgb(79, 70, 229),
-            anim_eq: Color32::from_rgb(165, 180, 252),
-            wave_levels: [0.08; 32],
+            anim_primary: initial_theme.primary,
+            anim_secondary: initial_theme.secondary,
+            anim_eq: initial_theme.eq,
+            wave_levels: [0.08; 36],
             wave_vel: [0.0; 36],
             shock_started_at: None,
             shimmer_started_at: None,
             current_level: 0.0,
             frame_dt: 0.016,
             last_frame: None,
+            bg_phase: 0.0,
+            blob_colors: [
+                Color32::from_rgb(59, 47, 99),
+                Color32::from_rgb(30, 78, 95),
+                Color32::from_rgb(74, 37, 69),
+            ],
+            blob_strength: [0.55, 0.5, 0.42],
             last_polled_pos: None,
             expected_pos: None,
             pending_pos: None,
@@ -852,45 +863,49 @@ impl CastApp {
         if rect.width() < 20.0 || rect.height() < 20.0 {
             return;
         }
-        let now = Instant::now();
-        let dt = self
-            .last_frame
-            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
-            .unwrap_or(0.016);
-        self.last_frame = Some(now);
-        self.frame_dt = dt;
-        let level_target = if matches!(self.status, Status::Recording) {
-            self.recorder.level()
+        if theme_for_id(&self.config.theme).id == "classic" {
+            self.draw_classic_background(ui, rect);
         } else {
-            0.0
-        };
-        let level_k = if level_target > self.current_level {
-            0.35
-        } else {
-            0.14
-        };
-        self.current_level += (level_target - self.current_level) * level_k;
-        let flash = if matches!(self.status, Status::Done) {
-            self.done_at
-                .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let anim_primary = self.anim_primary;
-        let anim_secondary = self.anim_secondary;
-        self.liquid.draw(
-            ui,
-            rect,
-            anim_primary,
-            anim_secondary,
-            LiquidFrame {
-                level: self.current_level,
-                recording: matches!(self.status, Status::Recording),
-                recognizing: matches!(self.status, Status::Busy(_)),
-                flash,
-            },
-        );
+            let now = Instant::now();
+            let dt = self
+                .last_frame
+                .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
+                .unwrap_or(0.016);
+            self.last_frame = Some(now);
+            self.frame_dt = dt;
+            let level_target = if matches!(self.status, Status::Recording) {
+                self.recorder.level()
+            } else {
+                0.0
+            };
+            let level_k = if level_target > self.current_level {
+                0.35
+            } else {
+                0.14
+            };
+            self.current_level += (level_target - self.current_level) * level_k;
+            let flash = if matches!(self.status, Status::Done) {
+                self.done_at
+                    .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let anim_primary = self.anim_primary;
+            let anim_secondary = self.anim_secondary;
+            self.liquid.draw(
+                ui,
+                rect,
+                anim_primary,
+                anim_secondary,
+                LiquidFrame {
+                    level: self.current_level,
+                    recording: matches!(self.status, Status::Recording),
+                    recognizing: matches!(self.status, Status::Busy(_)),
+                    flash,
+                },
+            );
+        }
         let painter = ui.painter().clone();
         self.draw_shockwave(&painter, rect);
         self.draw_shimmer(&painter, rect, ui.ctx().input(|input| input.time) as f32);
@@ -972,16 +987,184 @@ impl CastApp {
         }
     }
 
+    fn draw_classic_background(&mut self, ui: &mut egui::Ui, _rect: Rect) {
+        let rect = ui.max_rect();
+        if rect.width() < 20.0 || rect.height() < 20.0 {
+            return;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
+            .unwrap_or(0.016);
+        self.last_frame = Some(now);
+        self.frame_dt = dt;
+        let speed = match &self.status {
+            Status::Busy(_) => 2.1,
+            Status::Recording => 1.35,
+            _ => 0.65,
+        };
+        self.bg_phase += dt * speed;
+        let level_target = if matches!(self.status, Status::Recording) {
+            self.recorder.level()
+        } else {
+            0.0
+        };
+        let level_k = if level_target > self.current_level {
+            0.35
+        } else {
+            0.14
+        };
+        self.current_level += (level_target - self.current_level) * level_k;
+        let (target_colors, target_strength) = blob_targets(&self.status, self.current_level);
+        let color_k = 1.0 - (-dt * 3.0).exp();
+        for index in 0..3 {
+            self.blob_colors[index] =
+                lerp_color(self.blob_colors[index], target_colors[index], color_k);
+            self.blob_strength[index] +=
+                (target_strength[index] - self.blob_strength[index]) * color_k;
+        }
+        let flash = if matches!(self.status, Status::Done) {
+            self.done_at
+                .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let width = rect.width();
+        let height = rect.height();
+        let center = rect.center();
+        let t = self.bg_phase;
+        let blobs: [(Pos2, f32, Color32, f32); 4] = [
+            (
+                center
+                    + egui::vec2(
+                        (t * 0.21).sin() * width * 0.30,
+                        (t * 0.17 + 1.7).cos() * height * 0.34,
+                    ),
+                width * 0.62 * (1.0 + 0.08 * (t * 0.4).sin()),
+                self.blob_colors[0],
+                self.blob_strength[0],
+            ),
+            (
+                center
+                    + egui::vec2(
+                        (t * 0.16 + 2.4).cos() * width * 0.32,
+                        (t * 0.24 + 0.6).sin() * height * 0.36,
+                    ),
+                width * 0.55,
+                self.blob_colors[1],
+                self.blob_strength[1],
+            ),
+            (
+                center
+                    + egui::vec2(
+                        (t * 0.12 + 4.2).sin() * width * 0.24,
+                        (t * 0.29 + 2.9).cos() * height * 0.28,
+                    ),
+                width * 0.48,
+                self.blob_colors[2],
+                self.blob_strength[2],
+            ),
+            (center, width * 0.72, Color32::from_rgb(16, 185, 129), flash),
+        ];
+        let step = if rect.area() > 250_000.0 { 12.0 } else { 6.0 };
+        let cols = ((width / step).ceil() as usize + 1).max(2);
+        let rows = ((height / step).ceil() as usize + 1).max(2);
+        let mut mesh = egui::epaint::Mesh {
+            indices: Vec::with_capacity((cols - 1) * (rows - 1) * 6),
+            vertices: Vec::with_capacity(cols * rows),
+            texture_id: egui::TextureId::default(),
+        };
+        for row in 0..rows {
+            let py = if row == rows - 1 {
+                rect.bottom()
+            } else {
+                rect.top() + row as f32 * step
+            };
+            for col in 0..cols {
+                let px = if col == cols - 1 {
+                    rect.right()
+                } else {
+                    rect.left() + col as f32 * step
+                };
+                let point = egui::pos2(px, py);
+                let vertical = 1.0 - ((py - rect.top()) / height.max(1.0)).clamp(0.0, 1.0);
+                let mut r = 17.0 + 5.0 * vertical;
+                let mut g = 17.0 + 5.0 * vertical;
+                let mut b = 19.0 + 7.0 * vertical;
+                for (blob_center, radius, color, strength) in &blobs {
+                    if *strength <= 0.001 {
+                        continue;
+                    }
+                    let dx = px - blob_center.x;
+                    let dy = py - blob_center.y;
+                    let d2 = (dx * dx + dy * dy) / (radius * radius).max(1.0);
+                    if d2 > 4.0 {
+                        continue;
+                    }
+                    let falloff = (-3.0 * d2).exp() * strength;
+                    r += color.r() as f32 * falloff;
+                    g += color.g() as f32 * falloff;
+                    b += color.b() as f32 * falloff;
+                }
+                let mask = rounded_mask(point, rect, 16.0);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: point,
+                    uv: Pos2::ZERO,
+                    color: Color32::from_rgba_unmultiplied(
+                        r.clamp(0.0, 255.0) as u8,
+                        g.clamp(0.0, 255.0) as u8,
+                        b.clamp(0.0, 255.0) as u8,
+                        (255.0 * mask) as u8,
+                    ),
+                });
+            }
+        }
+        for row in 0..rows - 1 {
+            for col in 0..cols - 1 {
+                let a = (row * cols + col) as u32;
+                let b_index = a + 1;
+                let c = a + cols as u32;
+                let d = c + 1;
+                mesh.indices
+                    .extend_from_slice(&[a, b_index, c, b_index, d, c]);
+            }
+        }
+        let painter = ui.painter().clone();
+        painter.add(mesh);
+        let noise_id = self.liquid.noise_id();
+        {
+            let uv = Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
+            );
+            let clips = [
+                rect.shrink(16.0),
+                Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 16.0)),
+                Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 16.0), rect.max),
+                Rect::from_min_max(rect.min, egui::pos2(rect.min.x + 16.0, rect.max.y)),
+                Rect::from_min_max(egui::pos2(rect.max.x - 16.0, rect.min.y), rect.max),
+            ];
+            for clip in clips {
+                painter
+                    .clone()
+                    .with_clip_rect(clip)
+                    .image(noise_id, rect, uv, Color32::WHITE);
+            }
+        }
+    }
+
     fn draw_shockwave(&mut self, painter: &egui::Painter, rect: Rect) {
         let Some(started) = self.shock_started_at else {
             return;
         };
         let elapsed = started.elapsed().as_secs_f32();
-        if elapsed >= 0.45 {
+        if elapsed >= 0.4 {
             self.shock_started_at = None;
             return;
         }
-        let progress = elapsed / 0.45;
+        let progress = elapsed / 0.4;
         let back = progress - 1.0;
         let eased = 1.0 + 2.70158 * back * back * back + 1.70158 * back * back;
         let origin = egui::pos2(rect.left() + 26.0, rect.top() + 30.0);
@@ -1029,11 +1212,11 @@ impl CastApp {
             return;
         };
         let elapsed = started.elapsed().as_secs_f32();
-        if elapsed >= 0.9 {
+        if elapsed >= 0.6 {
             self.shimmer_started_at = None;
             return;
         }
-        let progress = elapsed / 0.9;
+        let progress = elapsed / 0.6;
         let eased = progress * progress * (3.0 - 2.0 * progress);
         let center_x = rect.left() - 80.0 + (rect.width() + 160.0) * eased;
         let fade = (progress * std::f32::consts::PI).sin();
@@ -1331,7 +1514,7 @@ impl CastApp {
         let (color, radius) = match &self.status {
             Status::Recording => (
                 C_RED,
-                5.0 + (time * 4.0).sin() * 0.7 + self.current_level * 1.3,
+                5.0 + (time * 4.0).sin() * 0.7 + self.current_level * 2.0,
             ),
             Status::Busy(_) => (C_BLUE, 5.0),
             Status::Done => (C_GREEN, 5.0),
@@ -1372,7 +1555,131 @@ impl CastApp {
         }
     }
 
+    fn draw_wave_classic(&mut self, ui: &mut egui::Ui) {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let time = ui.ctx().input(|input| input.time) as f32;
+        let dt = self.frame_dt.clamp(0.001, 0.033);
+        let bars = 36usize;
+        let spacing = rect.width() / bars as f32;
+        let bar_width = (spacing * 0.42).max(2.0);
+        let center_y = rect.center().y;
+        let painter = ui.painter().clone();
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), center_y),
+                egui::pos2(rect.right(), center_y),
+            ],
+            Stroke::new(1.0, Color32::from_white_alpha(18)),
+        );
+        for index in 0..bars {
+            let edge_pos = (index as f32 - 17.5) / 17.5;
+            let target = match &self.status {
+                Status::Recording => {
+                    let lvl = self.current_level;
+                    let edge = edge_pos.abs();
+                    let voice = lvl * (0.30 + 0.60 * (1.0 - edge));
+                    let phase = 0.07 * (time * 3.1 - index as f32 * 0.6).sin() * edge;
+                    let idle =
+                        0.05 * (1.0 - lvl) * (0.5 + 0.5 * (time * 1.8 + index as f32 * 0.45).sin());
+                    (voice + phase + idle).clamp(0.02, 1.0)
+                }
+                Status::Busy(_) => {
+                    0.30 + 0.30 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin())
+                }
+                _ => {
+                    0.10 + 0.05 * (time * 1.5 + index as f32 * 0.55).sin()
+                        + 0.02 * (time * 2.3 - index as f32).sin()
+                }
+            };
+            let envelope = 0.45 + 0.55 * (1.0 - edge_pos * edge_pos);
+            let target = (target * envelope).clamp(0.03, 1.0);
+            let stiffness = 90.0 + edge_pos.abs() * 90.0;
+            let damping = 2.0 * (0.45 + 0.35 * edge_pos.abs()) * stiffness.sqrt();
+            if matches!(self.status, Status::Recording) {
+                let k = if target > self.wave_levels[index] {
+                    0.35
+                } else {
+                    0.14
+                };
+                self.wave_levels[index] += (target - self.wave_levels[index]) * k;
+            } else {
+                let force =
+                    (target - self.wave_levels[index]) * stiffness - self.wave_vel[index] * damping;
+                self.wave_vel[index] += force * dt;
+                self.wave_levels[index] += self.wave_vel[index] * dt;
+            }
+            if self.wave_levels[index] < 0.0 {
+                self.wave_levels[index] = 0.0;
+                self.wave_vel[index] = self.wave_vel[index].max(0.0);
+            }
+            if self.wave_levels[index] > 1.0 {
+                self.wave_levels[index] = 1.0;
+                self.wave_vel[index] = self.wave_vel[index].min(0.0);
+            }
+            let level = self.wave_levels[index].clamp(0.03, 1.0);
+            let height = (3.0 + level * 30.0).min(rect.height());
+            let x = rect.left() + spacing * index as f32 + (spacing - bar_width) / 2.0;
+            let center_factor = 1.0 - edge_pos.abs() * 0.45;
+            let color = match &self.status {
+                Status::Recording => lerp_color(
+                    Color32::from_rgb(190, 60, 70),
+                    Color32::from_rgb(255, 176, 84),
+                    center_factor,
+                ),
+                Status::Busy(_) => {
+                    let shimmer =
+                        0.55 + 0.45 * (0.5 + 0.5 * (time * 5.5 - index as f32 * 0.75).sin());
+                    scaled_alpha(
+                        lerp_color(
+                            Color32::from_rgb(70, 60, 190),
+                            Color32::from_rgb(80, 190, 235),
+                            center_factor,
+                        ),
+                        shimmer,
+                    )
+                }
+                Status::Done => lerp_color(
+                    Color32::from_rgb(24, 120, 96),
+                    Color32::from_rgb(80, 220, 180),
+                    center_factor,
+                ),
+                _ => scaled_alpha(
+                    lerp_color(
+                        Color32::from_rgb(95, 115, 170),
+                        Color32::from_rgb(165, 185, 235),
+                        center_factor,
+                    ),
+                    0.45,
+                ),
+            };
+            let glow_alpha = ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
+            let glow_color =
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha);
+            let glow_height = (height + 8.0).min(rect.height());
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x - 2.0, center_y - glow_height / 2.0),
+                    egui::pos2(x + bar_width + 2.0, center_y + glow_height / 2.0),
+                ),
+                CornerRadius::same(4),
+                glow_color,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x, center_y - height / 2.0),
+                    egui::pos2(x + bar_width, center_y + height / 2.0),
+                ),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+    }
     fn draw_wave(&mut self, ui: &mut egui::Ui) {
+        if theme_for_id(&self.config.theme).id == "classic" {
+            self.draw_wave_classic(ui);
+            return;
+        }
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
@@ -1543,6 +1850,24 @@ impl CastApp {
             }
             _ => {
                 section_card(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_max_width(ui.available_width());
+                        row_label(ui, "Тема");
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            for theme in THEMES {
+                                if theme_chip(ui, &theme, self.config.theme == theme.id).clicked() {
+                                    self.config.theme = theme.id.to_string();
+                                    changed = true;
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
                     ui.vertical(|ui| {
                         changed |= toggle_row(ui, "Автовставка", &mut self.config.auto_insert, "insert_toggle");
                         ui.add_space(6.0);
@@ -1988,6 +2313,21 @@ impl eframe::App for CastApp {
             _ => 796.0,
         };
         let tab_h = context.animate_value_with_time(egui::Id::unique("tab_h"), tab_target, 0.25);
+        let theme_def = theme_for_id(&self.config.theme);
+        self.anim_primary = animate_color(
+            &context,
+            egui::Id::unique("anim_primary"),
+            theme_def.primary,
+        );
+        self.anim_secondary = animate_color(
+            &context,
+            egui::Id::unique("anim_secondary"),
+            theme_def.secondary,
+        );
+        self.anim_eq = animate_color(&context, egui::Id::unique("anim_eq"), theme_def.eq);
+        let theme_animating = self.anim_primary != theme_def.primary
+            || self.anim_secondary != theme_def.secondary
+            || self.anim_eq != theme_def.eq;
         let size = Vec2::new(
             440.0 + 20.0 * progress,
             108.0 + (tab_h - 108.0) * progress + update_extra * (1.0 - progress),
@@ -2045,7 +2385,8 @@ impl eframe::App for CastApp {
             }
         }
         let animating = (progress - settings_target).abs() > 0.002
-            || (update_extra - update_target).abs() > 0.5;
+            || (update_extra - update_target).abs() > 0.5
+            || theme_animating;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }
@@ -2098,6 +2439,51 @@ fn update_error_kind(error: &str) -> u8 {
         3
     } else {
         2
+    }
+}
+
+fn blob_targets(status: &Status, level: f32) -> ([Color32; 3], [f32; 3]) {
+    match status {
+        Status::Recording => (
+            [
+                Color32::from_rgb(159, 24, 52),
+                Color32::from_rgb(190, 110, 24),
+                Color32::from_rgb(140, 30, 80),
+            ],
+            [0.5 + level * 1.05, 0.45 + level * 0.85, 0.45 + level * 0.6],
+        ),
+        Status::Busy(_) => (
+            [
+                Color32::from_rgb(92, 32, 180),
+                Color32::from_rgb(32, 68, 190),
+                Color32::from_rgb(16, 120, 150),
+            ],
+            [0.7, 0.65, 0.55],
+        ),
+        Status::Done => (
+            [
+                Color32::from_rgb(59, 47, 99),
+                Color32::from_rgb(30, 78, 95),
+                Color32::from_rgb(74, 37, 69),
+            ],
+            [0.65, 0.55, 0.45],
+        ),
+        Status::Error(_) => (
+            [
+                Color32::from_rgb(120, 30, 40),
+                Color32::from_rgb(59, 47, 99),
+                Color32::from_rgb(74, 37, 69),
+            ],
+            [0.5, 0.4, 0.35],
+        ),
+        Status::Idle => (
+            [
+                Color32::from_rgb(59, 47, 99),
+                Color32::from_rgb(30, 78, 95),
+                Color32::from_rgb(74, 37, 69),
+            ],
+            [0.55, 0.5, 0.42],
+        ),
     }
 }
 
