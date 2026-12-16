@@ -161,7 +161,7 @@ impl CastApp {
                 ui.ctx().request_repaint();
             }
         }
-        if self.show_settings {
+        if self.show_settings || self.settings_progress >= 0.02 {
             self.draw_settings(ui);
         }
     }
@@ -218,16 +218,22 @@ impl CastApp {
             }
         }
         let settings_target = if self.show_settings { 1.0 } else { 0.0 };
+        let (settings_stiffness, settings_damping) = if settings_target > 0.5 {
+            (230.0, 25.0)
+        } else {
+            (520.0, 34.0)
+        };
         let (progress, settings_active) = spring::spring_value(
             &context,
             egui::Id::unique("settings_morph_spring"),
             settings_target,
             dt,
-            230.0,
-            25.0,
+            settings_stiffness,
+            settings_damping,
             0.001,
             0.01,
         );
+        self.settings_progress = progress;
         let update_target = if self.update_version.is_some() && !self.show_settings {
             34.0
         } else {
@@ -294,13 +300,14 @@ impl CastApp {
             || self.anim_secondary != theme_def.secondary
             || self.anim_eq != theme_def.eq;
         let card_size = Vec2::new(
-            440.0 + 20.0 * progress,
+            460.0,
             108.0
                 + (tab_h - 108.0) * progress
                 + update_extra * (1.0 - progress)
                 + error_extra * (1.0 - progress),
         );
         let size = card_size + Vec2::splat(CARD_MARGIN * 2.0);
+        self.settings_morph_active = settings_active;
         if !self.positioned {
             if let Some(position) = self
                 .saved_position(frame)
@@ -328,7 +335,39 @@ impl CastApp {
             let size_desync = actual_size
                 .map(|actual| (size - actual).length() > 2.0)
                 .unwrap_or(false);
-            if size_changed || size_desync {
+            if self.base_ready && (self.show_settings || settings_active) {
+                let monitor = context
+                    .input(|input| input.viewport().monitor_size)
+                    .unwrap_or(Vec2::new(1920.0, 1080.0));
+                let width = self.base_rect.width();
+                let new_x = self
+                    .base_rect
+                    .left()
+                    .clamp(14.0, (monitor.x - width - 14.0).max(14.0));
+                let new_y = if self.expand_up {
+                    (self.base_rect.bottom() - size.y).max(14.0)
+                } else {
+                    self.base_rect
+                        .top()
+                        .min((monitor.y - size.y - 14.0).max(14.0))
+                };
+                let target = Rect::from_min_size(egui::pos2(new_x, new_y), size);
+                if self.synced_rect != Some(target) {
+                    let scale = frame
+                        .winit_window()
+                        .map(|window| window.scale_factor() as f32)
+                        .filter(|scale| *scale > 0.0)
+                        .unwrap_or_else(|| context.pixels_per_point());
+                    let applied = crate::set_window_pos_sync(target.min, size, scale);
+                    if !applied {
+                        context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target.min));
+                        context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
+                    self.synced_rect = Some(target);
+                    self.expected_pos = Some(target.min);
+                }
+                self.window_size = size;
+            } else if size_changed || size_desync {
                 let mut applied_sync = false;
                 if size_changed {
                     if let Some(window) = frame.winit_window() {
@@ -343,13 +382,7 @@ impl CastApp {
                                     .input(|input| input.viewport().monitor_size)
                                     .unwrap_or(Vec2::new(1024.0, 768.0));
                                 let edge_pad = 14.0 - CARD_MARGIN;
-                                let new_y = if self.anchor_ready {
-                                    if self.expand_up {
-                                        (self.anchor_bottom - size.y).max(edge_pad)
-                                    } else {
-                                        self.anchor_top.min(monitor.y - size.y - edge_pad)
-                                    }
-                                } else if cur_top > monitor.y * 0.5 {
+                                let new_y = if cur_top > monitor.y * 0.5 {
                                     cur_bottom - size.y
                                 } else {
                                     cur_top
@@ -381,6 +414,7 @@ impl CastApp {
                     context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 }
                 self.window_size = size;
+                self.synced_rect = None;
             }
         }
         let animating =
@@ -411,6 +445,7 @@ impl CastApp {
         let visual_card = card_rect.shrink(-impulse);
         self.draw_background(ui, visual_card);
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            ui.set_clip_rect(card_rect);
             egui::Frame::NONE
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE)
@@ -489,6 +524,6 @@ impl eframe::App for CastApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        Color32::TRANSPARENT.to_normalized_gamma_f32()
+        [0.0, 0.0, 0.0, 0.0]
     }
 }

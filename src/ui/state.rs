@@ -2,11 +2,12 @@ use crate::api;
 use crate::audio::{list_input_devices, Recorder};
 use crate::config::{AppConfig, ProxyMode};
 use crate::ui::backgrounds::Backgrounds;
+use crate::ui::classic::ClassicBackground;
 use crate::ui::spring::Spring;
 use crate::ui::theme::{theme_for_id, LiquidBackground, CARD_MARGIN};
 use crate::ui::Status;
 use crate::updater::UpdateEvent;
-use egui::{Color32, CornerRadius, Pos2, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ pub struct CastApp {
     pub(crate) instance_rx: Option<mpsc::Receiver<()>>,
     pub(crate) liquid: LiquidBackground,
     pub(crate) backgrounds: Backgrounds,
+    pub(crate) classic_bg: ClassicBackground,
     pub(crate) anim_primary: Color32,
     pub(crate) anim_secondary: Color32,
     pub(crate) anim_eq: Color32,
@@ -60,9 +62,12 @@ pub struct CastApp {
     pub(crate) drag_overstretched: bool,
     pub(crate) morph_quiet_until: Option<Instant>,
     pub(crate) expand_up: bool,
-    pub(crate) anchor_top: f32,
-    pub(crate) anchor_bottom: f32,
-    pub(crate) anchor_ready: bool,
+    pub(crate) base_rect: Rect,
+    pub(crate) collapsed_height: f32,
+    pub(crate) base_ready: bool,
+    pub(crate) settings_morph_active: bool,
+    pub(crate) settings_progress: f32,
+    pub(crate) synced_rect: Option<Rect>,
     pub(crate) settings_tab: u8,
     pub(crate) show_whisper_key: bool,
     pub(crate) show_llm_key: bool,
@@ -136,7 +141,7 @@ impl CastApp {
             notice: String::new(),
             events: None,
             positioned: false,
-            window_size: Vec2::new(440.0 + CARD_MARGIN * 2.0, 108.0 + CARD_MARGIN * 2.0),
+            window_size: Vec2::new(460.0 + CARD_MARGIN * 2.0, 108.0 + CARD_MARGIN * 2.0),
             tray,
             tray_error,
             tray_category: 0,
@@ -147,6 +152,7 @@ impl CastApp {
             instance_rx: crate::take_show_receiver(),
             liquid: LiquidBackground::new(&creation.egui_ctx),
             backgrounds: Backgrounds::new(&creation.egui_ctx),
+            classic_bg: ClassicBackground::new(&creation.egui_ctx),
             anim_primary: initial_theme.primary,
             anim_secondary: initial_theme.secondary,
             anim_eq: initial_theme.eq,
@@ -177,9 +183,12 @@ impl CastApp {
             drag_overstretched: false,
             morph_quiet_until: None,
             expand_up: false,
-            anchor_top: 0.0,
-            anchor_bottom: 0.0,
-            anchor_ready: false,
+            base_rect: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
+            collapsed_height: 108.0 + CARD_MARGIN * 2.0,
+            base_ready: false,
+            settings_morph_active: false,
+            settings_progress: 0.0,
+            synced_rect: None,
             settings_tab: 0,
             show_whisper_key: false,
             show_llm_key: false,
@@ -228,10 +237,30 @@ impl CastApp {
             .input(|input| input.viewport().monitor_size)
             .map(|monitor| monitor.y)
             .unwrap_or(768.0);
-        self.anchor_top = current.y;
-        self.anchor_bottom = current.y + self.window_size.y;
-        self.expand_up = current.y + self.window_size.y * 0.5 > monitor_h * 0.5;
-        self.anchor_ready = true;
+        let width = self.window_size.x;
+        let current_h = self.window_size.y;
+        let preserve = self.base_ready && (self.show_settings || self.settings_morph_active);
+        let collapsed_h = if preserve {
+            self.collapsed_height
+        } else {
+            current_h
+        };
+        let top = if preserve && self.expand_up {
+            current.y + current_h - collapsed_h
+        } else {
+            current.y
+        };
+        self.base_rect =
+            Rect::from_min_size(egui::pos2(current.x, top), Vec2::new(width, collapsed_h));
+        self.collapsed_height = collapsed_h;
+        self.expand_up = if preserve {
+            self.expand_up
+        } else {
+            current.y + collapsed_h * 0.5 > monitor_h * 0.5
+        };
+        self.base_ready = true;
+        self.synced_rect = None;
+        self.backgrounds.motion.suspend_snap(current);
     }
 
     pub(crate) fn show_window(&mut self, context: &egui::Context) {
@@ -302,7 +331,11 @@ impl CastApp {
                 ))
             });
         let Some(current) = current else { return };
-        self.backgrounds.motion.update(current, self.pos_dragging);
+        let dt = context.input(|input| input.stable_dt.clamp(0.001, 0.05));
+        let suppress_snap = self.show_settings || self.settings_morph_active;
+        self.backgrounds
+            .motion
+            .update(current, self.pos_dragging, dt, suppress_snap);
         self.step_window_snap(context, current);
         let changed = self
             .last_polled_pos

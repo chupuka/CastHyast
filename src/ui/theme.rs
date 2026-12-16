@@ -241,43 +241,6 @@ pub(crate) fn smooth01(value: f32) -> f32 {
     value * value * (3.0 - 2.0 * value)
 }
 
-fn rounded_outline(rect: Rect, radius: f32, segments: usize) -> Vec<Pos2> {
-    let r = radius
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5)
-        .max(0.0);
-    let mut points = Vec::with_capacity(4 * (segments + 1));
-    let corners = [
-        (
-            egui::pos2(rect.left() + r, rect.top() + r),
-            std::f32::consts::PI,
-            std::f32::consts::PI * 1.5,
-        ),
-        (
-            egui::pos2(rect.right() - r, rect.top() + r),
-            std::f32::consts::PI * 1.5,
-            std::f32::consts::TAU,
-        ),
-        (
-            egui::pos2(rect.right() - r, rect.bottom() - r),
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        ),
-        (
-            egui::pos2(rect.left() + r, rect.bottom() - r),
-            std::f32::consts::FRAC_PI_2,
-            std::f32::consts::PI,
-        ),
-    ];
-    for (center, start, end) in corners {
-        for step in 0..=segments {
-            let angle = start + (end - start) * step as f32 / segments as f32;
-            points.push(center + Vec2::new(angle.cos() * r, angle.sin() * r));
-        }
-    }
-    points
-}
-
 pub fn draw_rounded_image(
     painter: &egui::Painter,
     texture_id: egui::TextureId,
@@ -289,63 +252,9 @@ pub fn draw_rounded_image(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let segments = 10usize;
-    let feather = 1.0f32;
-    let inner = rounded_outline(rect, radius, segments);
-    let outer = rounded_outline(rect.expand(feather), radius + feather, segments);
-    let count = inner.len();
-    let mut mesh = egui::epaint::Mesh {
-        indices: Vec::with_capacity(count * 9),
-        vertices: Vec::with_capacity(1 + count * 2),
-        texture_id,
-    };
-    let uv_at = |point: Pos2| {
-        let u = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let v = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        egui::pos2(uv.left() + uv.width() * u, uv.top() + uv.height() * v)
-    };
-    let center = rect.center();
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: center,
-        uv: uv_at(center),
-        color: tint,
-    });
-    for point in &inner {
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: *point,
-            uv: uv_at(*point),
-            color: tint,
-        });
-    }
-    let edge = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 0);
-    for point in &outer {
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: *point,
-            uv: uv_at(*point),
-            color: edge,
-        });
-    }
-    for index in 0..count {
-        let next = (index + 1) % count;
-        let a = 1 + index as u32;
-        let b = 1 + next as u32;
-        let c = 1 + count as u32 + index as u32;
-        let d = 1 + count as u32 + next as u32;
-        mesh.indices.extend_from_slice(&[0, a, b]);
-        mesh.indices.extend_from_slice(&[a, c, d, a, d, b]);
-    }
-    painter.with_clip_rect(rect).add(mesh);
-}
-
-pub fn rounded_contains(point: Pos2, rect: Rect, radius: f32) -> bool {
-    let center = rect.center();
-    let half = rect.size() * 0.5 - Vec2::splat(radius);
-    let dx = (point.x - center.x).abs() - half.x;
-    let dy = (point.y - center.y).abs() - half.y;
-    let ox = dx.max(0.0);
-    let oy = dy.max(0.0);
-    let signed_distance = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - radius;
-    signed_distance <= 0.01
+    let corner = egui::CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
+    let shape = egui::epaint::RectShape::filled(rect, corner, tint).with_texture(texture_id, uv);
+    painter.with_clip_rect(rect).add(shape);
 }
 
 pub fn make_noise(context: &egui::Context) -> TextureHandle {

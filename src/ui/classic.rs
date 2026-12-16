@@ -1,7 +1,99 @@
 use super::*;
 use crate::ui::Status;
-use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use std::time::Instant;
+use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, TextureHandle, Vec2};
+use std::time::{Duration, Instant};
+
+pub(crate) struct ClassicBackground {
+    texture: TextureHandle,
+    pixels: Vec<Color32>,
+    last_set: Option<Instant>,
+}
+
+impl ClassicBackground {
+    pub(crate) fn new(context: &egui::Context) -> Self {
+        let image = egui::ColorImage::filled([64, 48], Color32::from_rgb(17, 17, 19));
+        Self {
+            texture: context.load_texture("classic", image, egui::TextureOptions::LINEAR),
+            pixels: vec![Color32::from_rgb(17, 17, 19); 64 * 48],
+            last_set: None,
+        }
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        blobs: &[(f32, f32, f32, Color32, f32); 4],
+        noise_id: egui::TextureId,
+    ) {
+        let now = Instant::now();
+        let interval_ready = self
+            .last_set
+            .map(|at| now.duration_since(at) >= Duration::from_millis(33))
+            .unwrap_or(true);
+        if interval_ready {
+            self.rebuild(rect.width(), rect.height(), blobs);
+            let image = egui::ColorImage::new([64, 48], self.pixels.clone());
+            self.texture.set(image, egui::TextureOptions::LINEAR);
+            self.last_set = Some(now);
+        }
+        let painter = ui.painter().clone().with_clip_rect(rect);
+        let full_uv = Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 1.0));
+        draw_rounded_image(
+            &painter,
+            self.texture.id(),
+            rect,
+            full_uv,
+            CARD_R as f32,
+            Color32::WHITE,
+        );
+        let noise_uv = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
+        );
+        draw_rounded_image(
+            &painter,
+            noise_id,
+            rect,
+            noise_uv,
+            CARD_R as f32,
+            Color32::WHITE,
+        );
+    }
+
+    fn rebuild(&mut self, width: f32, height: f32, blobs: &[(f32, f32, f32, Color32, f32); 4]) {
+        for (index, pixel) in self.pixels.iter_mut().enumerate() {
+            let x = index % 64;
+            let y = index / 64;
+            let px = (x as f32 + 0.5) / 64.0 * width;
+            let py = (y as f32 + 0.5) / 48.0 * height;
+            let vertical = 1.0 - ((y as f32 + 0.5) / 48.0).clamp(0.0, 1.0);
+            let mut r = 17.0 + 5.0 * vertical;
+            let mut g = 17.0 + 5.0 * vertical;
+            let mut b = 19.0 + 7.0 * vertical;
+            for (blob_x, blob_y, radius, color, strength) in blobs {
+                if *strength <= 0.001 {
+                    continue;
+                }
+                let dx = px - blob_x;
+                let dy = py - blob_y;
+                let d2 = (dx * dx + dy * dy) / (radius * radius).max(1.0);
+                if d2 > 4.0 {
+                    continue;
+                }
+                let falloff = (-3.0 * d2).exp() * strength;
+                r += color.r() as f32 * falloff;
+                g += color.g() as f32 * falloff;
+                b += color.b() as f32 * falloff;
+            }
+            *pixel = Color32::from_rgb(
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+            );
+        }
+    }
+}
 
 impl CastApp {
     pub(crate) fn draw_classic_background(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -93,89 +185,17 @@ impl CastApp {
                 flash,
             ),
         ];
-        let step = if rect.area() > 250_000.0 { 12.0 } else { 6.0 };
-        let cols = ((width / step).ceil() as usize + 1).max(2);
-        let rows = ((height / step).ceil() as usize + 1).max(2);
-        let mut mesh = egui::epaint::Mesh {
-            indices: Vec::with_capacity((cols - 1) * (rows - 1) * 6),
-            vertices: Vec::with_capacity(cols * rows),
-            texture_id: egui::TextureId::default(),
-        };
-        let mut inside = Vec::with_capacity(cols * rows);
-        for row in 0..rows {
-            let py = if row == rows - 1 {
-                rect.bottom()
-            } else {
-                rect.top() + row as f32 * step
-            };
-            for col in 0..cols {
-                let px = if col == cols - 1 {
-                    rect.right()
-                } else {
-                    rect.left() + col as f32 * step
-                };
-                let point = egui::pos2(px, py);
-                let vertical = 1.0 - ((py - rect.top()) / height.max(1.0)).clamp(0.0, 1.0);
-                let mut r = 17.0 + 5.0 * vertical;
-                let mut g = 17.0 + 5.0 * vertical;
-                let mut b = 19.0 + 7.0 * vertical;
-                for (blob_center, radius, color, strength) in &blobs {
-                    if *strength <= 0.001 {
-                        continue;
-                    }
-                    let dx = px - blob_center.x;
-                    let dy = py - blob_center.y;
-                    let d2 = (dx * dx + dy * dy) / (radius * radius).max(1.0);
-                    if d2 > 4.0 {
-                        continue;
-                    }
-                    let falloff = (-3.0 * d2).exp() * strength;
-                    r += color.r() as f32 * falloff;
-                    g += color.g() as f32 * falloff;
-                    b += color.b() as f32 * falloff;
-                }
-                inside.push(rounded_contains(point, rect, CARD_R as f32));
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: point,
-                    uv: Pos2::ZERO,
-                    color: Color32::from_rgba_unmultiplied(
-                        r.clamp(0.0, 255.0) as u8,
-                        g.clamp(0.0, 255.0) as u8,
-                        b.clamp(0.0, 255.0) as u8,
-                        255,
-                    ),
-                });
-            }
-        }
-        for row in 0..rows - 1 {
-            for col in 0..cols - 1 {
-                let a = row * cols + col;
-                let b_index = a + 1;
-                let c = a + cols;
-                let d = c + 1;
-                if inside[a] && inside[b_index] && inside[c] && inside[d] {
-                    let a = a as u32;
-                    let b_index = b_index as u32;
-                    let c = c as u32;
-                    let d = d as u32;
-                    mesh.indices
-                        .extend_from_slice(&[a, b_index, c, b_index, d, c]);
-                }
-            }
-        }
-        let painter = ui.painter().clone().with_clip_rect(rect);
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(CARD_R),
-            Color32::from_rgb(17, 17, 19),
-        );
-        painter.add(mesh);
+        let local_blobs = blobs.map(|(blob_center, radius, color, strength)| {
+            (
+                blob_center.x - rect.left(),
+                blob_center.y - rect.top(),
+                radius,
+                color,
+                strength,
+            )
+        });
         let noise_id = self.liquid.noise_id();
-        let uv = Rect::from_min_size(
-            Pos2::ZERO,
-            Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
-        );
-        draw_rounded_image(&painter, noise_id, rect, uv, CARD_R as f32, Color32::WHITE);
+        self.classic_bg.draw(ui, rect, &local_blobs, noise_id);
     }
 
     pub(crate) fn draw_wave_classic(&mut self, ui: &mut egui::Ui) {

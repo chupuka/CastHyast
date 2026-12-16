@@ -16,6 +16,7 @@ const EDGE_INSET: f32 = 14.0;
 const SNAP_DISTANCE: f32 = 32.0;
 const RUBBER_FACTOR: f32 = 0.22;
 const MAX_OVERDRAG: f32 = 18.0;
+const SNAP_HOLD_SECS: f32 = 0.4;
 
 pub struct WindowMotion {
     pub vel: Vec2,
@@ -24,6 +25,7 @@ pub struct WindowMotion {
     pos_x_spring: Spring,
     pos_y_spring: Spring,
     snapping: bool,
+    snap_timer: f32,
     pub ripple_at: Option<Instant>,
     ripple_edge: u8,
     pub wave_at: Option<Instant>,
@@ -42,6 +44,7 @@ impl WindowMotion {
             pos_x_spring: Spring::new(0.0),
             pos_y_spring: Spring::new(0.0),
             snapping: false,
+            snap_timer: 0.0,
             ripple_at: None,
             ripple_edge: 0,
             wave_at: None,
@@ -52,7 +55,7 @@ impl WindowMotion {
         }
     }
 
-    pub fn update(&mut self, pos: Pos2, dragging: bool) {
+    pub fn update(&mut self, pos: Pos2, dragging: bool, dt: f32, suppress: bool) {
         let delta = pos - self.prev_pos.unwrap_or(pos);
         if dragging {
             self.vel = self.vel * 0.4 + delta * 0.6;
@@ -61,6 +64,49 @@ impl WindowMotion {
         }
         self.slosh *= 0.90;
         self.prev_pos = Some(pos);
+        self.snap_timer = if suppress {
+            0.0
+        } else if dragging {
+            SNAP_HOLD_SECS
+        } else {
+            (self.snap_timer - dt).max(0.0)
+        };
+        let snap_active = !suppress && (dragging || self.snap_timer > 0.0);
+        if dragging && !suppress {
+            self.pos_x_spring = Spring {
+                pos: pos.x,
+                vel: 0.0,
+                target: pos.x,
+            };
+            self.pos_y_spring = Spring {
+                pos: pos.y,
+                vel: 0.0,
+                target: pos.y,
+            };
+            self.snapping = false;
+        }
+        if !snap_active {
+            self.sync_snap(pos);
+        }
+    }
+
+    fn sync_snap(&mut self, pos: Pos2) {
+        self.pos_x_spring = Spring {
+            pos: pos.x,
+            vel: 0.0,
+            target: pos.x,
+        };
+        self.pos_y_spring = Spring {
+            pos: pos.y,
+            vel: 0.0,
+            target: pos.y,
+        };
+        self.snapping = false;
+    }
+
+    pub fn suspend_snap(&mut self, pos: Pos2) {
+        self.snap_timer = 0.0;
+        self.sync_snap(pos);
     }
 
     pub fn rubber_position(&self, raw: Pos2, size: Vec2, monitor: Vec2) -> (Pos2, bool) {
@@ -191,7 +237,8 @@ impl WindowMotion {
     }
 
     pub fn snap_position(&mut self, dt: f32) -> Option<Pos2> {
-        if !self.snapping {
+        if !self.snapping || self.snap_timer <= 0.0 {
+            self.snapping = false;
             return None;
         }
         self.pos_x_spring.step(dt, SNAP_STIFFNESS, SNAP_DAMPING);

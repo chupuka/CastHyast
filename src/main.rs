@@ -163,15 +163,17 @@ pub(crate) fn set_window_pos_sync(
     if hwnd == 0 || pixels_per_point <= 0.0 {
         return false;
     }
+    let width_px = (size.x * pixels_per_point).round() as i32;
+    let height_px = (size.y * pixels_per_point).round() as i32;
     unsafe {
         let _ = win32::SetWindowPos(
             hwnd as win32::Handle,
             std::ptr::null_mut(),
             (position.x * pixels_per_point).round() as i32,
             (position.y * pixels_per_point).round() as i32,
-            (size.x * pixels_per_point).round() as i32,
-            (size.y * pixels_per_point).round() as i32,
-            0x0014,
+            width_px,
+            height_px,
+            0x0114,
         );
     }
     true
@@ -195,22 +197,22 @@ fn disable_dwm_window_frame(window: win32::Handle) {
         style |= 0x8000_0000u32 | 0x1000_0000u32;
         let _ = win32::SetWindowLongPtrW(window, -16, style as isize);
         let mut ex_style = win32::GetWindowLongPtrW(window, -20) as u32;
-        ex_style &= !0x0000_0321u32;
+        ex_style &= !0x0000_0301u32;
         ex_style |= 0x0008_0080u32;
         let _ = win32::SetWindowLongPtrW(window, -20, ex_style as isize);
+        let margins = win32::Margins {
+            left: -1,
+            right: -1,
+            top: -1,
+            bottom: -1,
+        };
+        let _ = win32::DwmExtendFrameIntoClientArea(window, &margins);
         let transitions: u32 = 1;
         let _ = win32::DwmSetWindowAttribute(
             window,
             3,
             &transitions as *const u32 as *const std::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
-        );
-        let policy: i32 = 1;
-        let _ = win32::DwmSetWindowAttribute(
-            window,
-            2,
-            &policy as *const i32 as *const std::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
         );
         let border: u32 = 0xffff_fffe;
         let _ = win32::DwmSetWindowAttribute(
@@ -306,8 +308,17 @@ mod win32 {
 
     pub type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 
+    #[repr(C)]
+    pub struct Margins {
+        pub left: i32,
+        pub right: i32,
+        pub top: i32,
+        pub bottom: i32,
+    }
+
     #[link(name = "dwmapi")]
     extern "system" {
+        pub fn DwmExtendFrameIntoClientArea(hwnd: Handle, margins: *const Margins) -> i32;
         pub fn DwmSetWindowAttribute(
             hwnd: Handle,
             attribute: u32,
@@ -411,7 +422,7 @@ fn main() -> eframe::Result<()> {
         .with_has_shadow(false)
         .with_active(false)
         .with_inner_size(egui::vec2(
-            440.0 + ui::theme::CARD_MARGIN * 2.0,
+            460.0 + ui::theme::CARD_MARGIN * 2.0,
             108.0 + ui::theme::CARD_MARGIN * 2.0,
         ));
     let saved = config::AppConfig::load();
