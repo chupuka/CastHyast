@@ -200,7 +200,7 @@ impl CastApp {
 
     pub(crate) fn draw_wave_classic(&mut self, ui: &mut egui::Ui) {
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
         let dt = self.frame_dt.clamp(0.001, 0.033);
         let bars = 36usize;
@@ -261,7 +261,12 @@ impl CastApp {
                 self.wave_vel[index] = self.wave_vel[index].min(0.0);
             }
             let level = self.wave_levels[index].clamp(0.03, 1.0);
-            let height = (3.0 + level * 30.0).min(rect.height());
+            self.wave_peaks[index] *= (-dt * 4.0).exp();
+            if matches!(self.status, Status::Recording) {
+                self.wave_peaks[index] = self.wave_peaks[index].max(level);
+            }
+            let peak = self.wave_peaks[index];
+            let height = (2.5 + level * 24.0).min((rect.height() - 2.0).max(4.0));
             let x = rect.left() + spacing * index as f32 + (spacing - bar_width) / 2.0;
             let center_factor = 1.0 - edge_pos.abs() * 0.45;
             let color = match &self.status {
@@ -296,6 +301,18 @@ impl CastApp {
                     0.45,
                 ),
             };
+            if matches!(self.status, Status::Recording) && peak > level + 0.03 {
+                let peak_height = (2.5 + peak * 24.0).min((rect.height() - 2.0).max(4.0));
+                let peak_alpha = ((peak - level) * 170.0).clamp(0.0, 110.0) as u8;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(x - 1.0, center_y - peak_height / 2.0),
+                        egui::pos2(x + bar_width + 1.0, center_y + peak_height / 2.0),
+                    ),
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), peak_alpha),
+                );
+            }
             let glow_alpha = ((color.a() as f32) * (0.11 + 0.09 * level)).clamp(18.0, 30.0) as u8;
             let glow_color =
                 Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), glow_alpha);
@@ -316,6 +333,19 @@ impl CastApp {
                 CornerRadius::same(2),
                 color,
             );
+            let shock = self.wave_shock_boost(x + bar_width * 0.5, rect);
+            if shock > 0.02 {
+                let shock_height = height * (1.0 + 0.6 * shock);
+                let shock_alpha = (shock * 190.0).clamp(0.0, 255.0) as u8;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(x - 1.0, center_y - shock_height / 2.0),
+                        egui::pos2(x + bar_width + 1.0, center_y + shock_height / 2.0),
+                    ),
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), shock_alpha),
+                );
+            }
         }
     }
 }

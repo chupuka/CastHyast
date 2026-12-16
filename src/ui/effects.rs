@@ -4,7 +4,7 @@ use std::time::Instant;
 
 impl CastApp {
     pub(crate) fn draw_background(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if rect.width() < 20.0 || rect.height() < 20.0 {
+        if rect.width() < 26.0 || rect.height() < 26.0 {
             return;
         }
         let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
@@ -302,5 +302,19 @@ impl CastApp {
             FontId::proportional(11.0),
             Color32::from_rgba_unmultiplied(110, 243, 205, (255.0 * fade) as u8),
         );
+        let response = ui
+            .interact(
+                rect,
+                ui.scope_id().with("copied_badge_click"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Нажмите, чтобы скопировать ещё раз");
+        if response.clicked() && !self.last_recognized_text.is_empty() {
+            let text = self.last_recognized_text.clone();
+            ui.ctx().copy_text(text);
+            self.done_at = Some(Instant::now());
+            self.card_impulse.impulse(8.0);
+        }
     }
 }

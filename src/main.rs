@@ -173,7 +173,7 @@ pub(crate) fn set_window_pos_sync(
             (position.y * pixels_per_point).round() as i32,
             width_px,
             height_px,
-            0x0114,
+            0x0014,
         );
     }
     true
@@ -198,15 +198,9 @@ fn disable_dwm_window_frame(window: win32::Handle) {
         let _ = win32::SetWindowLongPtrW(window, -16, style as isize);
         let mut ex_style = win32::GetWindowLongPtrW(window, -20) as u32;
         ex_style &= !0x0000_0301u32;
-        ex_style |= 0x0008_0080u32;
+        ex_style &= !0x0008_0000u32;
+        ex_style |= 0x0000_0080u32;
         let _ = win32::SetWindowLongPtrW(window, -20, ex_style as isize);
-        let margins = win32::Margins {
-            left: -1,
-            right: -1,
-            top: -1,
-            bottom: -1,
-        };
-        let _ = win32::DwmExtendFrameIntoClientArea(window, &margins);
         let transitions: u32 = 1;
         let _ = win32::DwmSetWindowAttribute(
             window,
@@ -308,17 +302,8 @@ mod win32 {
 
     pub type WndProc = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
 
-    #[repr(C)]
-    pub struct Margins {
-        pub left: i32,
-        pub right: i32,
-        pub top: i32,
-        pub bottom: i32,
-    }
-
     #[link(name = "dwmapi")]
     extern "system" {
-        pub fn DwmExtendFrameIntoClientArea(hwnd: Handle, margins: *const Margins) -> i32;
         pub fn DwmSetWindowAttribute(
             hwnd: Handle,
             attribute: u32,
@@ -405,6 +390,56 @@ fn load_app_icon() -> Option<std::sync::Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        let message = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            String::new()
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_default();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let text = format!(
+            "time: {secs}\nthread: {:?}\nmessage: {}\nlocation: {}\nbacktrace:\n{backtrace}\n\n",
+            std::thread::current().id(),
+            message,
+            location
+        );
+        let exe_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("crash.log")));
+        let written = exe_path
+            .as_ref()
+            .map(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map(|mut file| {
+                        let _ = std::io::Write::write_all(&mut file, text.as_bytes());
+                    })
+                    .is_ok()
+            })
+            .unwrap_or(false);
+        if !written {
+            let path = std::env::temp_dir().join("casthyast_crash.log");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = std::io::Write::write_all(&mut file, text.as_bytes());
+            }
+        }
+    }));
     let Some(_single_instance) = acquire_single_instance() else {
         return Ok(());
     };
@@ -422,8 +457,8 @@ fn main() -> eframe::Result<()> {
         .with_has_shadow(false)
         .with_active(false)
         .with_inner_size(egui::vec2(
-            460.0 + ui::theme::CARD_MARGIN * 2.0,
-            108.0 + ui::theme::CARD_MARGIN * 2.0,
+            345.0 + ui::theme::CARD_MARGIN * 2.0,
+            81.0 + ui::theme::CARD_MARGIN * 2.0,
         ));
     let saved = config::AppConfig::load();
     if let (Some(x), Some(y)) = (saved.window_x, saved.window_y) {
@@ -437,6 +472,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     eframe::run_native(

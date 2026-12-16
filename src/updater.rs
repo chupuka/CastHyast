@@ -27,10 +27,6 @@ impl CastApp {
         if self.update_checking {
             return;
         }
-        if self.config.github_repo.trim().is_empty() {
-            self.show_update_badge(3, "Задайте репозиторий GitHub".to_string());
-            return;
-        }
         self.update_checking = true;
         self.clear_update_badge();
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
@@ -198,10 +194,12 @@ fn parse_version(version: &str) -> ([u64; 8], usize) {
 }
 
 pub async fn fetch_latest_release(config: &AppConfig) -> Result<Option<(String, String)>, String> {
-    let repo = config.github_repo.trim();
-    if repo.is_empty() {
-        return Ok(None);
-    }
+    let repo_owned = config.github_repo.trim().to_string();
+    let repo = if repo_owned.is_empty() {
+        "chupuka/CastHyast"
+    } else {
+        repo_owned.as_str()
+    };
     let client = build_client(config)?;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let response = client

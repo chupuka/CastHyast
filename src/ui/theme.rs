@@ -9,9 +9,9 @@ pub const C_RED: Color32 = Color32::from_rgb(244, 63, 94);
 pub const C_GREEN: Color32 = Color32::from_rgb(16, 185, 129);
 pub const C_BLUE: Color32 = Color32::from_rgb(139, 110, 255);
 pub const C_DOT_IDLE: Color32 = Color32::from_rgb(140, 150, 180);
-pub const BTN: f32 = 28.0;
-pub const FIELD_H: f32 = 28.0;
-pub const LABEL_W: f32 = 100.0;
+pub const BTN: f32 = 24.0;
+pub const FIELD_H: f32 = 24.0;
+pub const LABEL_W: f32 = 76.0;
 pub const CARD_R: u8 = 16;
 pub const CARD_MARGIN: f32 = 6.0;
 

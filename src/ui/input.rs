@@ -1,6 +1,6 @@
 use super::icons::draw_icon;
 use super::icons::IconKind;
-use super::theme::{C_FAINT, FIELD_H, LABEL_W};
+use super::theme::FIELD_H;
 use super::widgets::{draw_spinner, glass_frame, glass_rect, text_width};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2};
 
@@ -15,10 +15,6 @@ pub fn proxy_badge(ui: &mut egui::Ui) {
         FontId::monospace(8.5),
         Color32::from_rgba_unmultiplied(190, 200, 220, 205),
     );
-}
-
-pub fn row_label(ui: &mut egui::Ui, label: &str) {
-    row_label_w(ui, label, LABEL_W);
 }
 
 pub fn row_label_w(ui: &mut egui::Ui, label: &str, width: f32) {
@@ -56,7 +52,7 @@ pub fn glass_input(
             ui.add_space(6.0);
             let visible_now = show.as_ref().map(|flag| **flag).unwrap_or(false);
             let right_pad = if show.is_some() { 50.0 } else { 28.0 };
-            let field_w = ui.available_width().max(10.0);
+            let field_w = (ui.available_width() - ui.spacing().item_spacing.x - 2.0).max(10.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(field_w, FIELD_H), Sense::hover());
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::same(7), Color32::from_black_alpha(75));
@@ -72,8 +68,8 @@ pub fn glass_input(
             });
             let field_id = ui.make_persistent_id(salt);
             let inner = Rect::from_min_max(
-                egui::pos2(rect.left() + 10.0, rect.top() + 5.0),
-                egui::pos2(rect.right() - right_pad, rect.bottom() - 5.0),
+                egui::pos2(rect.left() + 10.0, rect.top() + 2.0),
+                egui::pos2(rect.right() - right_pad, rect.bottom() - 2.0),
             );
             let secondary_released = ui.ctx().input(|input| {
                 input
@@ -238,11 +234,6 @@ pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
     response.inner
 }
 
-pub fn section_caption(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(11.0).strong().color(C_FAINT));
-    ui.add_space(6.0);
-}
-
 pub fn update_action_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -291,49 +282,4 @@ pub fn update_action_button(
         Color32::from_rgb(235, 238, 255),
     );
     response
-}
-
-pub fn status_badge(painter: &egui::Painter, rect: Rect, ok: bool, label: &str, fade: f32) {
-    let fade = fade.clamp(0.0, 1.0);
-    let (fill, stroke_color, text_color) = if ok {
-        (
-            Color32::from_rgba_unmultiplied(16, 185, 129, (30.0 * fade) as u8),
-            Color32::from_rgba_unmultiplied(16, 185, 129, (175.0 * fade) as u8),
-            Color32::from_rgba_unmultiplied(52, 224, 170, (255.0 * fade) as u8),
-        )
-    } else {
-        (
-            Color32::from_rgba_unmultiplied(244, 63, 94, (28.0 * fade) as u8),
-            Color32::from_rgba_unmultiplied(244, 63, 94, (170.0 * fade) as u8),
-            Color32::from_rgba_unmultiplied(253, 164, 175, (255.0 * fade) as u8),
-        )
-    };
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect.shrink(0.5),
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke_color),
-        egui::epaint::StrokeKind::Inside,
-    );
-    let center_y = rect.center().y;
-    let text_x = if ok {
-        let left = rect.left() + 8.0;
-        let points = [
-            egui::pos2(left, center_y + 0.5),
-            egui::pos2(left + 3.5, center_y + 3.5),
-            egui::pos2(left + 8.0, center_y - 3.0),
-        ];
-        painter.line_segment([points[0], points[1]], Stroke::new(1.6, text_color));
-        painter.line_segment([points[1], points[2]], Stroke::new(1.6, text_color));
-        rect.center().x + 6.0
-    } else {
-        rect.center().x
-    };
-    painter.text(
-        egui::pos2(text_x, center_y),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        text_color,
-    );
 }

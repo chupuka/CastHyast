@@ -1,7 +1,7 @@
 use super::icons::{draw_icon, BtnContent, IconKind};
 use super::input::row_label_w;
 use super::spring::Spring;
-use super::theme::{lerp_color, scaled_alpha, ThemeDef, BTN, C_MUTE, C_TEXT, FIELD_H, LABEL_W};
+use super::theme::{lerp_color, scaled_alpha, BTN, C_MUTE, C_TEXT, FIELD_H, LABEL_W};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use std::time::Instant;
 
@@ -60,6 +60,8 @@ pub fn glass_frame(
     );
     let id = ui.scope_id().with(salt);
     let down = enabled && response.is_pointer_button_down_on();
+    let clicked = response.clicked();
+    let hovered = response.hovered();
     let dt = context.input(|input| input.stable_dt.clamp(0.001, 0.05));
     let now = Instant::now();
     let fx = context.data_mut(|data| {
@@ -67,8 +69,7 @@ pub fn glass_frame(
         fx.press.target = if down { 1.0 } else { 0.0 };
         fx.press.step(dt, 420.0, 8.6);
         let released = fx.was_down && !down;
-        if (released || response.clicked()) && enabled && (response.hovered() || response.clicked())
-        {
+        if (released || clicked) && enabled && (hovered || clicked) {
             fx.ring_at = Some(now);
         }
         fx.was_down = down;
@@ -84,8 +85,7 @@ pub fn glass_frame(
     }
     let press = fx.press.pos.clamp(-0.6, 1.0);
     let visual = rect.shrink(press * 1.5);
-    let hover_t =
-        context.animate_bool_with_time(id.with("hover"), enabled && response.hovered(), 0.15);
+    let hover_t = context.animate_bool_with_time(id.with("hover"), enabled && hovered, 0.15);
     let (fill, stroke_color) = if accent {
         let time = context.input(|input| input.time) as f32;
         let breathe = 0.55 + 0.45 * (time * 3.2).sin();
@@ -337,7 +337,7 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
     let painter = ui.painter().clone();
     glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);
     let base_w = seg_w - 4.0;
-    let stretch = (vel_x.abs() * 0.04).clamp(0.0, seg_w * 0.22);
+    let stretch = (vel_x.abs() * 0.04).clamp(0.0, (seg_w * 0.22).max(0.0));
     let pill_w = (base_w + stretch).min(width - 4.0);
     let center_x = (rect.left() + 2.0 + pos_x + base_w * 0.5).clamp(
         rect.left() + 2.0 + pill_w * 0.5,
@@ -374,6 +374,82 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
     }
 }
 
+pub fn mini_segmented(
+    ui: &mut egui::Ui,
+    items: &[(&str, &str, IconKind)],
+    active: usize,
+    salt: &str,
+) -> Option<usize> {
+    let width = ui.available_width();
+    let count = items.len().max(1) as f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BTN), Sense::hover());
+    let seg_w = width / count;
+    let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
+    let target_x = active as f32 * seg_w;
+    let spring_id = ui.scope_id().with(salt).with("mini_pill");
+    let (pos_x, vel_x, settled) = ui.ctx().data_mut(|data| {
+        let spring = data.get_temp_mut_or_insert_with(spring_id, || Spring::new(target_x));
+        spring.target = target_x;
+        spring.step(dt, 280.0, 22.0);
+        (spring.pos, spring.vel, spring.settled(0.01, 0.05))
+    });
+    if !settled {
+        ui.ctx().request_repaint();
+    }
+    let painter = ui.painter().clone();
+    glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);
+    let base_w = seg_w - 4.0;
+    let stretch = (vel_x.abs() * 0.04).clamp(0.0, (seg_w * 0.22).max(0.0));
+    let pill_w = (base_w + stretch).min(width - 4.0);
+    let center_x = (rect.left() + 2.0 + pos_x + base_w * 0.5).clamp(
+        rect.left() + 2.0 + pill_w * 0.5,
+        rect.right() - 2.0 - pill_w * 0.5,
+    );
+    let pill = Rect::from_center_size(
+        egui::pos2(center_x, rect.center().y),
+        Vec2::new(pill_w, BTN - 4.0),
+    );
+    glass_rect(&painter, pill, 6, Color32::from_white_alpha(24), 45);
+    let mut clicked = None;
+    for (index, (label, hover, icon)) in items.iter().enumerate() {
+        let seg_center = egui::pos2(rect.left() + seg_w * (index as f32 + 0.5), rect.center().y);
+        let text_w = text_width(ui, label, 11.0);
+        let content_w = 16.0 + 4.0 + text_w;
+        let icon_rect = Rect::from_center_size(
+            egui::pos2(seg_center.x - content_w * 0.5 + 8.0, seg_center.y),
+            Vec2::new(16.0, 16.0),
+        );
+        let is_active = active == index;
+        let color = if is_active {
+            C_TEXT
+        } else {
+            Color32::from_gray(160)
+        };
+        draw_icon(&painter, icon_rect, *icon, color);
+        painter.text(
+            egui::pos2(icon_rect.right() + 4.0, seg_center.y),
+            Align2::LEFT_CENTER,
+            *label,
+            FontId::proportional(11.0),
+            color,
+        );
+        let seg = Rect::from_min_size(
+            egui::pos2(rect.left() + seg_w * index as f32, rect.top()),
+            Vec2::new(seg_w, BTN),
+        );
+        let response = ui.interact(seg, ui.scope_id().with(salt).with(index), Sense::click());
+        let response = if hover.is_empty() {
+            response
+        } else {
+            response.on_hover_text(*hover)
+        };
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
 pub fn text_width(ui: &egui::Ui, label: &str, size: f32) -> f32 {
     ui.painter()
         .layout_no_wrap(
@@ -405,34 +481,4 @@ pub fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f3
             ),
         );
     }
-}
-
-pub fn theme_chip(ui: &mut egui::Ui, theme: &ThemeDef, active: bool) -> egui::Response {
-    let width = text_width(ui, theme.name, 11.0) + 28.0;
-    let (response, rect) = glass_frame(
-        ui,
-        Vec2::new(width, 22.0),
-        6,
-        theme.id,
-        active,
-        12,
-        false,
-        true,
-    );
-    let painter = ui.painter();
-    let center = egui::pos2(rect.left() + 11.0, rect.center().y);
-    painter.circle_filled(center, 4.0, theme.primary);
-    painter.circle_filled(
-        center + Vec2::new(-1.2, -1.2),
-        1.4,
-        Color32::from_white_alpha(130),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 21.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        theme.name,
-        FontId::proportional(11.0),
-        if active { C_TEXT } else { C_MUTE },
-    );
-    response
 }

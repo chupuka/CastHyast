@@ -41,6 +41,11 @@ pub struct CastApp {
     pub(crate) anim_eq: Color32,
     pub(crate) wave_levels: [f32; 36],
     pub(crate) wave_vel: [f32; 36],
+    pub(crate) wave_peaks: [f32; 36],
+    pub(crate) done_glow_at: Option<Instant>,
+    pub(crate) error_shake_at: Option<Instant>,
+    pub(crate) wave_shock_at: Option<Instant>,
+    pub(crate) last_recognized_text: String,
     pub(crate) shock_started_at: Option<Instant>,
     pub(crate) shimmer_started_at: Option<Instant>,
     pub(crate) current_level: f32,
@@ -67,6 +72,7 @@ pub struct CastApp {
     pub(crate) base_ready: bool,
     pub(crate) settings_morph_active: bool,
     pub(crate) settings_progress: f32,
+    pub(crate) os_card_height: f32,
     pub(crate) synced_rect: Option<Rect>,
     pub(crate) settings_tab: u8,
     pub(crate) show_whisper_key: bool,
@@ -86,7 +92,9 @@ pub struct CastApp {
     pub(crate) scratch: String,
     pub(crate) field_ids: [Option<egui::Id>; 13],
     pub(crate) mic_devices: Vec<String>,
+    pub(crate) last_mic_refresh: Option<Instant>,
     pub(crate) exit_ip: String,
+    pub(crate) net_badge_flash_at: Option<Instant>,
     pub(crate) ssh_notice: String,
     pub(crate) generated_pubkey: String,
     pub(crate) probe_rx: Option<tokio::sync::mpsc::Receiver<Result<String, String>>>,
@@ -141,7 +149,7 @@ impl CastApp {
             notice: String::new(),
             events: None,
             positioned: false,
-            window_size: Vec2::new(460.0 + CARD_MARGIN * 2.0, 108.0 + CARD_MARGIN * 2.0),
+            window_size: Vec2::new(345.0 + CARD_MARGIN * 2.0, 81.0 + CARD_MARGIN * 2.0),
             tray,
             tray_error,
             tray_category: 0,
@@ -158,6 +166,11 @@ impl CastApp {
             anim_eq: initial_theme.eq,
             wave_levels: [0.08; 36],
             wave_vel: [0.0; 36],
+            wave_peaks: [0.0; 36],
+            done_glow_at: None,
+            error_shake_at: None,
+            wave_shock_at: None,
+            last_recognized_text: String::new(),
             shock_started_at: None,
             shimmer_started_at: None,
             current_level: 0.0,
@@ -184,10 +197,11 @@ impl CastApp {
             morph_quiet_until: None,
             expand_up: false,
             base_rect: Rect::from_min_size(Pos2::ZERO, Vec2::ZERO),
-            collapsed_height: 108.0 + CARD_MARGIN * 2.0,
+            collapsed_height: 81.0 + CARD_MARGIN * 2.0,
             base_ready: false,
             settings_morph_active: false,
             settings_progress: 0.0,
+            os_card_height: 81.0,
             synced_rect: None,
             settings_tab: 0,
             show_whisper_key: false,
@@ -207,7 +221,9 @@ impl CastApp {
             scratch: String::new(),
             field_ids: [None; 13],
             mic_devices: list_input_devices(),
+            last_mic_refresh: None,
             exit_ip: String::new(),
+            net_badge_flash_at: None,
             ssh_notice: String::new(),
             generated_pubkey: String::new(),
             probe_rx: None,
@@ -220,9 +236,7 @@ impl CastApp {
         if app.config.proxy_mode == ProxyMode::Builtin && app.config.ssh.auto_connect {
             let _ = crate::net::global_tunnel().start(&app.config.ssh);
         }
-        if !app.config.github_repo.trim().is_empty() {
-            app.spawn_update_check();
-        }
+        app.spawn_update_check();
         app
     }
 
@@ -237,13 +251,26 @@ impl CastApp {
             .input(|input| input.viewport().monitor_size)
             .map(|monitor| monitor.y)
             .unwrap_or(768.0);
-        let width = self.window_size.x;
-        let current_h = self.window_size.y;
+        let width = if self.window_size.x.is_finite() && self.window_size.x > 0.0 {
+            self.window_size.x
+        } else {
+            345.0 + CARD_MARGIN * 2.0
+        };
+        let current_h = if self.window_size.y.is_finite() && self.window_size.y > 0.0 {
+            self.window_size.y
+        } else {
+            81.0 + CARD_MARGIN * 2.0
+        };
         let preserve = self.base_ready && (self.show_settings || self.settings_morph_active);
-        let collapsed_h = if preserve {
+        let collapsed_raw = if preserve {
             self.collapsed_height
         } else {
             current_h
+        };
+        let collapsed_h = if collapsed_raw.is_finite() && collapsed_raw > 0.0 {
+            collapsed_raw
+        } else {
+            81.0 + CARD_MARGIN * 2.0
         };
         let top = if preserve && self.expand_up {
             current.y + current_h - collapsed_h
@@ -311,6 +338,14 @@ impl CastApp {
     }
 
     pub(crate) fn refresh_mics(&mut self) {
+        if self
+            .last_mic_refresh
+            .map(|at| at.elapsed() < Duration::from_millis(750))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.last_mic_refresh = Some(Instant::now());
         self.mic_devices = list_input_devices();
     }
 

@@ -117,7 +117,9 @@ impl CastApp {
                 self.done_at = None;
                 self.notice.clear();
                 self.wave_vel = [0.0; 36];
+                self.wave_peaks = [0.0; 36];
                 self.shock_started_at = Some(Instant::now());
+                self.wave_shock_at = Some(Instant::now());
                 self.shimmer_started_at = None;
                 self.card_impulse.impulse(CARD_IMPULSE_PRESS);
             }
@@ -132,6 +134,7 @@ impl CastApp {
             return;
         }
         self.started_at = None;
+        self.wave_shock_at = Some(Instant::now());
         self.status = Status::Busy("Распознаю...".to_string());
         self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
         let (sender, receiver) = tokio::sync::mpsc::channel(16);
@@ -190,6 +193,7 @@ impl CastApp {
                     self.status = Status::Busy(stage);
                 }
                 api::WorkerEvent::Done(text) => {
+                    self.last_recognized_text = text.clone();
                     self.status = Status::Done;
                     self.done_at = Some(Instant::now());
                     self.shimmer_started_at = Some(Instant::now());

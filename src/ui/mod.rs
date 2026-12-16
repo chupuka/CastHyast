@@ -38,7 +38,7 @@ pub(crate) enum Status {
 }
 
 impl CastApp {
-    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui, card_rect: Rect) {
         let pointer_local = ui.ctx().input(|input| input.pointer.interact_pos());
         let pointer_moved = ui.ctx().input(|input| {
             input
@@ -120,7 +120,17 @@ impl CastApp {
         let hash = status_hash(&self.status);
         if hash != self.status_hash {
             self.status_hash = hash;
-            self.status_fade_at = Some(Instant::now());
+            let now = Instant::now();
+            self.status_fade_at = Some(now);
+            match &self.status {
+                Status::Recording => self.card_impulse.impulse(-12.0),
+                Status::Done => {
+                    self.card_impulse.impulse(14.0);
+                    self.done_glow_at = Some(now);
+                }
+                Status::Error(_) => self.error_shake_at = Some(now),
+                _ => {}
+            }
         }
         let fade_progress = self
             .status_fade_at
@@ -128,7 +138,7 @@ impl CastApp {
             .unwrap_or(1.0);
         let fade_factor = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         self.draw_header(ui, fade_factor);
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         self.draw_wave(ui);
         self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
@@ -161,8 +171,33 @@ impl CastApp {
                 ui.ctx().request_repaint();
             }
         }
-        if self.show_settings || self.settings_progress >= 0.02 {
-            self.draw_settings(ui);
+        let closing = !self.show_settings;
+        let settings_alpha = if closing {
+            ((self.settings_progress - 0.80) / 0.20).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.show_settings || (self.settings_progress >= 0.02 && settings_alpha > 0.001) {
+            let expanded_height = match self.settings_tab {
+                0 => 385.0,
+                1 => 415.0,
+                _ => 680.0,
+            };
+            let settings_top = ui.cursor().min.y;
+            let inner_top = card_rect.top() + 9.0;
+            let offset = (settings_top - inner_top).max(0.0);
+            let layout_height = (expanded_height - 18.0 - offset).max(0.0);
+            let layout_rect = Rect::from_min_size(
+                egui::pos2(ui.cursor().min.x, settings_top),
+                Vec2::new(ui.available_width(), layout_height),
+            );
+            let clip_rect = Rect::from_min_max(
+                egui::pos2(card_rect.left(), settings_top),
+                egui::pos2(card_rect.right(), card_rect.bottom()),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(layout_rect), |ui| {
+                self.draw_settings(ui, settings_alpha, clip_rect);
+            });
         }
     }
 }
@@ -273,7 +308,11 @@ impl CastApp {
             0.2,
         );
         let error_extra = error_extra_raw.max(0.0);
-        let tab_target = 680.0;
+        let tab_target = match self.settings_tab {
+            0 => 385.0,
+            1 => 415.0,
+            _ => 680.0,
+        };
         let (tab_h, tab_active) = spring::spring_value(
             &context,
             egui::Id::unique("tab_h_spring"),
@@ -299,14 +338,29 @@ impl CastApp {
         let theme_animating = self.anim_primary != theme_def.primary
             || self.anim_secondary != theme_def.secondary
             || self.anim_eq != theme_def.eq;
-        let card_size = Vec2::new(
-            460.0,
-            108.0
-                + (tab_h - 108.0) * progress
-                + update_extra * (1.0 - progress)
-                + error_extra * (1.0 - progress),
-        );
-        let size = card_size + Vec2::splat(CARD_MARGIN * 2.0);
+        let card_height = 81.0
+            + (tab_h - 81.0) * progress
+            + update_extra * (1.0 - progress)
+            + error_extra * (1.0 - progress);
+        let card_size = Vec2::new(345.0, card_height.max(52.0));
+        let compact_height = 81.0 + update_extra + error_extra;
+        let target_os_height = if tab_active {
+            tab_target.max(tab_h)
+        } else {
+            tab_target
+        };
+        let os_card_height = if self.show_settings || self.settings_progress > 0.01 {
+            if target_os_height >= self.os_card_height || !tab_active {
+                target_os_height
+            } else {
+                self.os_card_height
+            }
+        } else {
+            compact_height
+        };
+        self.os_card_height = os_card_height;
+        let os_card_size = Vec2::new(345.0, os_card_height);
+        let size = os_card_size + Vec2::splat(CARD_MARGIN * 2.0);
         self.settings_morph_active = settings_active;
         if !self.positioned {
             if let Some(position) = self
@@ -335,7 +389,9 @@ impl CastApp {
             let size_desync = actual_size
                 .map(|actual| (size - actual).length() > 2.0)
                 .unwrap_or(false);
-            if self.base_ready && (self.show_settings || settings_active) {
+            if self.base_ready
+                && (self.show_settings || settings_active || self.settings_progress > 0.001)
+            {
                 let monitor = context
                     .input(|input| input.viewport().monitor_size)
                     .unwrap_or(Vec2::new(1920.0, 1080.0));
@@ -426,24 +482,98 @@ impl CastApp {
             || self.backgrounds.motion.is_snapping()
             || !self.backgrounds.motion.spec_settled()
             || self.backgrounds.motion.slosh.length() > 0.05
+            || self.done_glow_at.is_some()
+            || self.error_shake_at.is_some()
+            || self.wave_shock_at.is_some()
             || self.backgrounds.motion.edge_fx_active(Instant::now());
         let hovered = context.input(|input| input.pointer.interact_pos().is_some());
-        let repaint_ms =
-            if self.is_busy() || animating || hovered || physics_active || self.pos_dragging {
-                16
-            } else {
-                33
-            };
+        let repaint_ms = if animating {
+            8
+        } else if self.is_busy() || hovered || physics_active || self.pos_dragging {
+            16
+        } else {
+            33
+        };
         if matches!(self.status, Status::Recording) {
             context.request_repaint();
         } else {
             context.request_repaint_after(Duration::from_millis(repaint_ms));
         }
         let viewport_rect = ui.max_rect();
-        let card_rect = viewport_rect.shrink(CARD_MARGIN);
+        let window_rect = Rect::from_min_size(viewport_rect.min, size);
+        let card_rect = if self.expand_up {
+            Rect::from_min_size(
+                egui::pos2(
+                    window_rect.left() + CARD_MARGIN,
+                    window_rect.bottom() - CARD_MARGIN - card_size.y,
+                ),
+                card_size,
+            )
+        } else {
+            Rect::from_min_size(window_rect.min + Vec2::splat(CARD_MARGIN), card_size)
+        };
         let impulse = (self.card_impulse.pos * motion::CARD_IMPULSE_GAIN).clamp(-3.2, 3.2);
-        let visual_card = card_rect.shrink(-impulse);
-        self.draw_background(ui, visual_card);
+        let shake_dx = match self.error_shake_at {
+            Some(at) => {
+                let elapsed = at.elapsed().as_secs_f32();
+                if elapsed < 0.3 {
+                    (1.0 - elapsed / 0.3) * 3.5 * (elapsed * 55.0).sin()
+                } else {
+                    self.error_shake_at = None;
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        let visual_card = card_rect
+            .shrink(-impulse)
+            .translate(Vec2::new(shake_dx, 0.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(window_rect), |ui| {
+            ui.set_clip_rect(window_rect);
+            self.draw_background(ui, visual_card);
+        });
+        let fx_painter = ui.painter().clone().with_clip_rect(window_rect);
+        if let Some(at) = self.done_glow_at {
+            let elapsed = at.elapsed().as_secs_f32();
+            if elapsed < 0.45 {
+                let fade = 1.0 - elapsed / 0.45;
+                let alpha = (fade * fade * 190.0) as u8;
+                fx_painter.rect_stroke(
+                    visual_card.shrink(0.5),
+                    CornerRadius::same(CARD_R),
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(52, 211, 153, alpha)),
+                    egui::epaint::StrokeKind::Inside,
+                );
+            } else {
+                self.done_glow_at = None;
+            }
+        }
+        if matches!(self.status, Status::Recording) {
+            let lvl = self.current_level.clamp(0.0, 1.0);
+            let time = context.input(|input| input.time) as f32;
+            let pulse = 0.5 + 0.5 * (time * 6.0).sin();
+            let glow_alpha = (36.0 + 44.0 * lvl * pulse) as u8;
+            let core_alpha = ((150.0 + 90.0 * lvl) * (0.75 + 0.25 * pulse)).clamp(0.0, 255.0) as u8;
+            let stroke_w = 1.2 + 0.7 * lvl * pulse;
+            fx_painter.rect_stroke(
+                visual_card.shrink(0.5),
+                CornerRadius::same(CARD_R),
+                Stroke::new(
+                    stroke_w + 2.2,
+                    Color32::from_rgba_unmultiplied(244, 63, 94, glow_alpha),
+                ),
+                egui::epaint::StrokeKind::Inside,
+            );
+            fx_painter.rect_stroke(
+                visual_card.shrink(0.5),
+                CornerRadius::same(CARD_R),
+                Stroke::new(
+                    stroke_w,
+                    Color32::from_rgba_unmultiplied(244, 63, 94, core_alpha),
+                ),
+                egui::epaint::StrokeKind::Inside,
+            );
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
             ui.set_clip_rect(card_rect);
             egui::Frame::NONE
@@ -451,14 +581,14 @@ impl CastApp {
                 .stroke(Stroke::NONE)
                 .corner_radius(CornerRadius::same(CARD_R))
                 .inner_margin(egui::Margin {
-                    left: 14,
-                    right: 14,
-                    top: 14,
-                    bottom: 12,
+                    left: 10,
+                    right: 10,
+                    top: 9,
+                    bottom: 9,
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    self.draw(ui);
+                    self.draw(ui, card_rect);
                 });
         });
     }

@@ -11,6 +11,14 @@ pub enum IconKind {
     EyeSlash,
     Clipboard,
     Check,
+    Keyboard,
+    Insert,
+    Click,
+    Hold,
+    Refresh,
+    Key,
+    Globe,
+    Lock,
 }
 
 pub enum BtnContent<'a> {
@@ -183,6 +191,145 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
                 1.2,
                 color,
             );
+        }
+        IconKind::Keyboard => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::new(12.0, 8.0)),
+                CornerRadius::same(2),
+                Stroke::new(1.3, color),
+                egui::epaint::StrokeKind::Inside,
+            );
+            for row_y in [-2.0f32, 0.8] {
+                for key_x in [-3.8f32, 0.0, 3.8] {
+                    painter.circle_filled(center + Vec2::new(key_x, row_y), 0.75, color);
+                }
+            }
+            icon_line(
+                painter,
+                center + Vec2::new(-2.6, 2.8),
+                center + Vec2::new(2.6, 2.8),
+                1.2,
+                color,
+            );
+        }
+        IconKind::Insert => {
+            icon_line(
+                painter,
+                center + Vec2::new(-3.0, -4.5),
+                center + Vec2::new(3.0, -4.5),
+                1.35,
+                color,
+            );
+            icon_line(
+                painter,
+                center + Vec2::new(0.0, -4.5),
+                center + Vec2::new(0.0, 4.5),
+                1.35,
+                color,
+            );
+            icon_line(
+                painter,
+                center + Vec2::new(-3.0, 4.5),
+                center + Vec2::new(3.0, 4.5),
+                1.35,
+                color,
+            );
+        }
+        IconKind::Click => {
+            painter.circle_stroke(center, 4.4, Stroke::new(1.3, color));
+            painter.circle_filled(center, 1.6, color);
+            for dir in [
+                Vec2::new(0.0, -1.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                Vec2::new(-1.0, 0.0),
+            ] {
+                icon_line(painter, center + dir * 5.4, center + dir * 6.4, 1.2, color);
+            }
+        }
+        IconKind::Hold => {
+            painter.circle_stroke(center, 4.4, Stroke::new(2.6, color));
+            painter.circle_filled(center, 1.6, color);
+        }
+        IconKind::Refresh => {
+            let mut previous = None;
+            for step in 0..=14 {
+                let angle = (35.0 + step as f32 * 20.0).to_radians();
+                let point = center + Vec2::new(angle.cos() * 4.8, angle.sin() * 4.8);
+                if let Some(prev) = previous {
+                    icon_line(painter, prev, point, 1.35, color);
+                }
+                previous = Some(point);
+            }
+            let end_angle = (35.0_f32 + 14.0 * 20.0).to_radians();
+            let end = center + Vec2::new(end_angle.cos() * 4.8, end_angle.sin() * 4.8);
+            icon_line(painter, end, end + Vec2::new(-2.4, 0.6), 1.35, color);
+            icon_line(painter, end, end + Vec2::new(0.6, -2.4), 1.35, color);
+        }
+        IconKind::Key => {
+            painter.circle_stroke(
+                center + Vec2::new(-2.8, -2.8),
+                2.9,
+                Stroke::new(1.35, color),
+            );
+            icon_line(
+                painter,
+                center + Vec2::new(-0.8, -0.8),
+                center + Vec2::new(4.2, 4.2),
+                1.35,
+                color,
+            );
+            icon_line(
+                painter,
+                center + Vec2::new(2.0, 2.0),
+                center + Vec2::new(4.0, 1.0),
+                1.35,
+                color,
+            );
+            icon_line(
+                painter,
+                center + Vec2::new(3.4, 3.4),
+                center + Vec2::new(5.4, 2.4),
+                1.35,
+                color,
+            );
+        }
+        IconKind::Globe => {
+            painter.circle_stroke(center, 5.2, Stroke::new(1.3, color));
+            let mut previous = None;
+            for step in 0..=20 {
+                let angle = step as f32 / 20.0 * std::f32::consts::TAU;
+                let point = center + Vec2::new(angle.cos() * 2.2, angle.sin() * 5.2);
+                if let Some(prev) = previous {
+                    icon_line(painter, prev, point, 1.15, color);
+                }
+                previous = Some(point);
+            }
+            icon_line(
+                painter,
+                center + Vec2::new(-5.2, 0.0),
+                center + Vec2::new(5.2, 0.0),
+                1.15,
+                color,
+            );
+        }
+        IconKind::Lock => {
+            painter.rect_stroke(
+                Rect::from_center_size(center + Vec2::new(0.0, 1.6), Vec2::new(8.0, 7.0)),
+                CornerRadius::same(2),
+                Stroke::new(1.35, color),
+                egui::epaint::StrokeKind::Inside,
+            );
+            let mut previous = None;
+            for step in 0..=10 {
+                let angle = std::f32::consts::PI * (1.0 - step as f32 / 10.0);
+                let point = center + Vec2::new(angle.cos() * 3.0, -1.9 - angle.sin() * 3.4);
+                if let Some(prev) = previous {
+                    icon_line(painter, prev, point, 1.35, color);
+                }
+                previous = Some(point);
+            }
+            painter.circle_filled(center + Vec2::new(0.0, 1.6), 1.4, color);
         }
         IconKind::Check => {
             icon_line(

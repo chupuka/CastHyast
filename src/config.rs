@@ -63,6 +63,9 @@ fn d_true() -> bool {
 fn d_theme() -> String {
     "classic".to_string()
 }
+fn d_repo() -> String {
+    "chupuka/CastHyast".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,7 +90,7 @@ pub struct AppConfig {
     pub proxy_mode: ProxyMode,
     #[serde(default)]
     pub ssh: SshTunnelConfig,
-    #[serde(default)]
+    #[serde(default = "d_repo")]
     pub github_repo: String,
     #[serde(default = "d_theme")]
     pub theme: String,
@@ -120,7 +123,7 @@ impl Default for AppConfig {
             proxy: String::new(),
             proxy_mode: ProxyMode::Off,
             ssh: SshTunnelConfig::default(),
-            github_repo: String::new(),
+            github_repo: d_repo(),
             theme: d_theme(),
             hotkey: d_hk(),
             mode: RecordMode::Toggle,

@@ -28,23 +28,23 @@ impl CastApp {
     }
 
     pub(crate) fn draw_dot(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 32.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
         let (color, radius) = match &self.status {
             Status::Recording => (
                 C_RED,
-                5.0 + (time * 4.0).sin() * 0.7 + self.current_level * 2.0,
+                4.0 + (time * 4.0).sin() * 0.6 + self.current_level * 1.6,
             ),
-            Status::Busy(_) => (C_BLUE, 5.0),
-            Status::Done => (C_GREEN, 5.0),
-            Status::Error(_) => (C_RED, 5.0),
-            Status::Idle => (C_DOT_IDLE, 5.0),
+            Status::Busy(_) => (C_BLUE, 4.0),
+            Status::Done => (C_GREEN, 4.0),
+            Status::Error(_) => (C_RED, 4.0),
+            Status::Idle => (C_DOT_IDLE, 4.0),
         };
         let painter = ui.painter();
         match &self.status {
             Status::Recording => {
                 let lvl = self.current_level;
-                let ring_radius = 8.5 + lvl * 4.5 + (time * 3.5).sin() * (0.8 + lvl);
+                let ring_radius = 6.5 + lvl * 3.5 + (time * 3.5).sin() * (0.6 + lvl);
                 let alpha =
                     (95.0 + lvl * 120.0 + 25.0 * (time * 3.5).sin()).clamp(30.0, 225.0) as u8;
                 painter.circle_stroke(
@@ -54,7 +54,7 @@ impl CastApp {
                 );
             }
             Status::Busy(_) => {
-                let ring_radius = 9.0 + 1.5 * (time * 2.4).sin();
+                let ring_radius = 7.0 + 1.2 * (time * 2.4).sin();
                 let alpha = (90.0 + 60.0 * (time * 2.4).sin()).clamp(20.0, 160.0) as u8;
                 painter.circle_stroke(
                     rect.center(),
@@ -68,7 +68,7 @@ impl CastApp {
         if matches!(self.status, Status::Recording) {
             painter.circle_filled(
                 rect.center(),
-                2.0,
+                1.6,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 230),
             );
         }
@@ -79,9 +79,9 @@ impl CastApp {
             return;
         };
         let error = error.clone();
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         let width = ui.available_width();
-        egui::Frame::NONE
+        let frame = egui::Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
             .stroke(Stroke::new(
                 1.0,
@@ -101,11 +101,24 @@ impl CastApp {
                     .wrap(),
                 );
             });
+        let response = ui
+            .interact(
+                frame.response.rect,
+                ui.scope_id().with("error_plaquette_click"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Нажмите, чтобы скопировать ошибку");
+        if response.clicked() {
+            ui.ctx().copy_text(error);
+            self.status = Status::Idle;
+            self.card_impulse.impulse(8.0);
+        }
     }
 
     pub(crate) fn draw_header(&mut self, ui: &mut egui::Ui, fade_factor: f32) {
         let full_width = ui.available_width();
-        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, 32.0), Sense::hover());
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, 26.0), Sense::hover());
         let buttons_width = BTN * 4.0 + 6.0 * 3.0;
         let right_rect = egui::Rect::from_min_max(
             egui::pos2(row_rect.max.x - buttons_width, row_rect.min.y),
