@@ -30,8 +30,6 @@ pub struct CastApp {
     pub(crate) tray_category: u8,
     pub(crate) hidden: bool,
     pub(crate) exit_requested: bool,
-    pub(crate) woke_for_recording: bool,
-    pub(crate) show_rx: Option<mpsc::Receiver<()>>,
     pub(crate) instance_rx: Option<mpsc::Receiver<()>>,
     pub(crate) liquid: LiquidBackground,
     pub(crate) backgrounds: Backgrounds,
@@ -72,7 +70,6 @@ pub struct CastApp {
     pub(crate) base_ready: bool,
     pub(crate) settings_morph_active: bool,
     pub(crate) settings_progress: f32,
-    pub(crate) os_card_height: f32,
     pub(crate) synced_rect: Option<Rect>,
     pub(crate) settings_tab: u8,
     pub(crate) show_whisper_key: bool,
@@ -109,8 +106,8 @@ impl CastApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::TRANSPARENT;
-        visuals.window_fill = Color32::from_rgb(17, 17, 19);
-        visuals.extreme_bg_color = Color32::from_rgb(30, 30, 30);
+        visuals.window_fill = Color32::TRANSPARENT;
+        visuals.extreme_bg_color = Color32::TRANSPARENT;
         visuals.override_text_color = Some(Color32::from_rgb(237, 237, 237));
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
@@ -155,8 +152,6 @@ impl CastApp {
             tray_category: 0,
             hidden: false,
             exit_requested: false,
-            woke_for_recording: false,
-            show_rx: None,
             instance_rx: crate::take_show_receiver(),
             liquid: LiquidBackground::new(&creation.egui_ctx),
             backgrounds: Backgrounds::new(&creation.egui_ctx),
@@ -201,7 +196,6 @@ impl CastApp {
             base_ready: false,
             settings_morph_active: false,
             settings_progress: 0.0,
-            os_card_height: 81.0,
             synced_rect: None,
             settings_tab: 0,
             show_whisper_key: false,
@@ -323,20 +317,6 @@ impl CastApp {
         }
     }
 
-    pub(crate) fn poll_show(&mut self, context: &egui::Context) {
-        if self
-            .show_rx
-            .as_ref()
-            .map(|receiver| receiver.try_recv().is_ok())
-            .unwrap_or(false)
-        {
-            self.show_rx = None;
-            self.show_window(context);
-            self.card_impulse
-                .impulse(crate::ui::motion::CARD_IMPULSE_RELEASE);
-        }
-    }
-
     pub(crate) fn refresh_mics(&mut self) {
         if self
             .last_mic_refresh
@@ -366,18 +346,44 @@ impl CastApp {
                 ))
             });
         let Some(current) = current else { return };
+        let actual = frame
+            .winit_window()
+            .and_then(|window| {
+                let position = window.outer_position().ok()?;
+                let scale = window.scale_factor() as f32;
+                if scale <= 0.0 {
+                    return None;
+                }
+                Some(egui::pos2(
+                    position.x as f32 / scale,
+                    position.y as f32 / scale,
+                ))
+            })
+            .unwrap_or(current);
         let dt = context.input(|input| input.stable_dt.clamp(0.001, 0.05));
         let suppress_snap = self.show_settings || self.settings_morph_active;
         self.backgrounds
             .motion
             .update(current, self.pos_dragging, dt, suppress_snap);
+        if self.pos_dragging {
+            self.base_ready = false;
+            self.synced_rect = None;
+            self.pending_pos = None;
+            self.pending_pos_at = None;
+        }
+        let release_now = self.pos_release_pending;
         self.step_window_snap(context, current);
         let changed = self
             .last_polled_pos
             .map(|previous| (current - previous).length() > 0.5)
             .unwrap_or(false);
         self.last_polled_pos = Some(current);
-        if changed {
+        if self.pos_dragging || (release_now && !self.backgrounds.motion.is_snapping()) {
+            self.expected_pos = Some(actual);
+            self.last_polled_pos = Some(actual);
+            self.pending_pos = None;
+            self.pending_pos_at = None;
+        } else if changed {
             let quiet = self
                 .morph_quiet_until
                 .is_some_and(|until| Instant::now() < until);

@@ -19,7 +19,6 @@ impl CastApp {
             let slot_h = 44.0;
             let time = ui.ctx().input(|input| input.time) as f32;
             let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
-            ui.ctx().request_repaint();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for theme in THEMES {
@@ -87,36 +86,74 @@ impl CastApp {
                             }
                         }
                         "horizon" => {
-                            painter.rect_filled(
-                                Rect::from_min_max(
-                                    egui::pos2(visual.left() + 3.0, center.y + 2.0),
-                                    egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
-                                ),
-                                CornerRadius::same(6),
-                                scaled_alpha(theme.secondary, 0.55),
+                            let panel = Rect::from_min_max(
+                                egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
+                                egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
                             );
-                            for pass in 0..2 {
-                                let mut previous = None;
-                                for step in 0..=16 {
-                                    let u = step as f32 / 16.0;
-                                    let x = visual.left() + 3.0 + u * (visual.width() - 6.0);
-                                    let arc = (1.0 - (2.0 * u - 1.0).powi(2)) * 7.0;
-                                    let y =
-                                        center.y + 6.0 - arc + (u * 9.0 + time * 1.2).sin() * 0.8;
-                                    let point = egui::pos2(x, y);
-                                    if let Some(prev) = previous {
-                                        let (color, width) = if pass == 0 {
-                                            (scaled_alpha(theme.primary, 0.45), 3.0)
-                                        } else {
-                                            (
-                                                Color32::from_rgba_unmultiplied(165, 243, 252, 230),
-                                                1.4,
-                                            )
-                                        };
-                                        painter
-                                            .line_segment([prev, point], Stroke::new(width, color));
+                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(14, 16, 20));
+                            let cols = 12usize;
+                            let rows = 4usize;
+                            let step_x = (panel.width() - 6.0) / cols as f32;
+                            let step_y = 2.8f32;
+                            let base_y = panel.bottom() - 3.0;
+                            for col in 0..cols {
+                                let u = col as f32 / (cols - 1) as f32;
+                                let edge = (u - 0.5) * 2.0;
+                                let bell = (-edge * edge * 3.0).exp();
+                                let wave = (0.22 + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
+                                    .clamp(0.0, 1.0);
+                                let x = panel.left() + 3.0 + (col as f32 + 0.5) * step_x;
+                                for row in 0..rows {
+                                    let y = base_y - row as f32 * step_y;
+                                    let rect = Rect::from_center_size(
+                                        egui::pos2(x, y),
+                                        Vec2::splat(1.5),
+                                    );
+                                    if wave * rows as f32 > row as f32 + 0.35 {
+                                        let c = lerp_color(
+                                            theme.primary,
+                                            theme.eq,
+                                            row as f32 / (rows - 1) as f32,
+                                        );
+                                        painter.rect_filled(
+                                            rect,
+                                            CornerRadius::same(0),
+                                            scaled_alpha(c, 0.55 + 0.40 * wave),
+                                        );
+                                    } else {
+                                        painter.rect_filled(
+                                            rect,
+                                            CornerRadius::same(0),
+                                            Color32::from_white_alpha(20),
+                                        );
                                     }
-                                    previous = Some(point);
+                                }
+                            }
+                            for p in 0..8usize {
+                                let age = (time * 1.1 + p as f32 * 0.37).fract();
+                                let col = (p * 3 + 2) % cols;
+                                let u = col as f32 / (cols - 1) as f32;
+                                let edge = (u - 0.5) * 2.0;
+                                let bell = (-edge * edge * 3.0).exp();
+                                let wave = (0.22 + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
+                                    .clamp(0.0, 1.0);
+                                let x = panel.left() + 3.0 + (col as f32 + 0.5) * step_x;
+                                let start_y = base_y - wave * rows as f32 * step_y;
+                                let top_y = panel.top() + 3.0;
+                                let y = start_y + (top_y - start_y) * age;
+                                let alpha = ((age * 6.0).min(1.0) * (1.0 - age) * (1.0 - age) * 230.0)
+                                    .clamp(0.0, 255.0) as u8;
+                                if alpha > 3 {
+                                    painter.rect_filled(
+                                        Rect::from_center_size(egui::pos2(x, y), Vec2::splat(1.4)),
+                                        CornerRadius::same(0),
+                                        Color32::from_rgba_unmultiplied(
+                                            theme.eq.r(),
+                                            theme.eq.g(),
+                                            theme.eq.b(),
+                                            alpha,
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -190,7 +227,7 @@ impl CastApp {
             });
             ui.add_space(6.0);
             let mut picked: Option<&'static str> = None;
-            let specs = ["Alt+V", "Alt+Space", "Ctrl+Alt+V", "Ctrl+Space"];
+            let specs = ["Alt+V", "F8", "Alt+Space", "Ctrl+Alt+V", "Ctrl+Space"];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let total_w = ui.available_width();

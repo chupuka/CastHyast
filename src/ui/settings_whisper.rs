@@ -38,26 +38,28 @@ impl CastApp {
                 "whisper_model",
                 LABEL_W,
             );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (i, model) in ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-base"]
-                    .iter()
-                    .enumerate()
-                {
-                    if chip_button(
-                        ui,
-                        model,
-                        self.config.whisper_model == *model,
-                        ["whisper_chip_0", "whisper_chip_1", "whisper_chip_2"][i],
-                    )
-                    .clicked()
+            if is_groq_base_url(&self.config.whisper_base_url) {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (i, model) in ["whisper-large-v3-turbo", "whisper-large-v3"]
+                        .iter()
+                        .enumerate()
                     {
-                        self.config.whisper_model = model.to_string();
-                        *changed = true;
+                        if chip_button(
+                            ui,
+                            model,
+                            self.config.whisper_model == *model,
+                            ["whisper_chip_0", "whisper_chip_1"][i],
+                        )
+                        .clicked()
+                        {
+                            self.config.whisper_model = model.to_string();
+                            *changed = true;
+                        }
                     }
-                }
-            });
+                });
+            }
         });
     }
 }

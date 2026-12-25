@@ -45,30 +45,36 @@ impl CastApp {
                 "llm_model",
                 LABEL_W,
             );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (i, model) in [
-                    "llama-3.3-70b-versatile",
-                    "llama-3.1-8b-instant",
+            if is_groq_base_url(&self.config.llm_base_url) {
+                ui.add_space(8.0);
+                let models = [
                     "openai/gpt-oss-120b",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if chip_button(
-                        ui,
-                        model,
-                        self.config.llm_model == *model,
-                        ["llm_chip_0", "llm_chip_1", "llm_chip_2"][i],
-                    )
-                    .clicked()
-                    {
-                        self.config.llm_model = model.to_string();
-                        *changed = true;
-                    }
+                    "openai/gpt-oss-20b",
+                    "qwen/qwen3.8-27b",
+                    "llama-3.3-70b-versatile",
+                ];
+                let salts = ["llm_chip_0", "llm_chip_1", "llm_chip_2", "llm_chip_3"];
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for col in 0..2 {
+                            let i = row * 2 + col;
+                            let model = models[i];
+                            if chip_button(
+                                ui,
+                                model,
+                                self.config.llm_model == model,
+                                salts[i],
+                            )
+                            .clicked()
+                            {
+                                self.config.llm_model = model.to_string();
+                                *changed = true;
+                            }
+                        }
+                    });
                 }
-            });
+            }
         });
     }
 }

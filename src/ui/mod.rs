@@ -37,7 +37,31 @@ pub(crate) enum Status {
     Error(String),
 }
 
+pub(crate) fn is_groq_base_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("groq.com")
+}
+
 impl CastApp {
+    fn current_tab_height(&self) -> f32 {
+        match self.settings_tab {
+            0 => {
+                if is_groq_base_url(&self.config.whisper_base_url) {
+                    320.0
+                } else {
+                    286.0
+                }
+            }
+            1 => {
+                if is_groq_base_url(&self.config.llm_base_url) {
+                    380.0
+                } else {
+                    320.0
+                }
+            }
+            _ => 680.0,
+        }
+    }
+
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui, card_rect: Rect) {
         let pointer_local = ui.ctx().input(|input| input.pointer.interact_pos());
         let pointer_moved = ui.ctx().input(|input| {
@@ -57,6 +81,8 @@ impl CastApp {
         if background_drag.drag_started() {
             self.pos_dragging = true;
             self.pos_release_pending = false;
+            self.base_ready = false;
+            self.synced_rect = None;
             self.backgrounds.motion.cancel_snap();
             self.drag_velocity = Vec2::ZERO;
             self.drag_overstretched = false;
@@ -65,6 +91,10 @@ impl CastApp {
             }
             self.drag_last_pos = self.last_polled_pos.or(self.expected_pos);
             self.drag_last_at = Some(Instant::now());
+        }
+        if self.pos_dragging {
+            self.base_ready = false;
+            self.synced_rect = None;
         }
         if self.pos_dragging && background_drag.dragged() && pointer_moved {
             if let (Some(anchor), Some(pointer_local)) = (self.drag_anchor, pointer_local) {
@@ -113,6 +143,17 @@ impl CastApp {
             self.pos_release_pending = true;
             self.drag_anchor = None;
             self.drag_last_at = None;
+            self.base_ready = false;
+            self.synced_rect = None;
+            if let Some(current) = ui
+                .ctx()
+                .input(|input| input.viewport().outer_rect)
+                .map(|rect| rect.min)
+                .or(self.last_polled_pos)
+            {
+                self.expected_pos = Some(current);
+                self.last_polled_pos = Some(current);
+            }
         }
         if !background_drag.is_pointer_button_down_on() && !self.pos_dragging {
             self.drag_anchor = None;
@@ -139,7 +180,7 @@ impl CastApp {
         let fade_factor = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         self.draw_header(ui, fade_factor);
         ui.add_space(6.0);
-        self.draw_wave(ui);
+        self.draw_wave(ui, card_rect);
         self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
         if self.update_version.is_some() {
@@ -178,15 +219,10 @@ impl CastApp {
             1.0
         };
         if self.show_settings || (self.settings_progress >= 0.02 && settings_alpha > 0.001) {
-            let expanded_height = match self.settings_tab {
-                0 => 385.0,
-                1 => 415.0,
-                _ => 680.0,
-            };
             let settings_top = ui.cursor().min.y;
             let inner_top = card_rect.top() + 9.0;
             let offset = (settings_top - inner_top).max(0.0);
-            let layout_height = (expanded_height - 18.0 - offset).max(0.0);
+            let layout_height = (card_rect.height() - 18.0 - offset).max(0.0);
             let layout_rect = Rect::from_min_size(
                 egui::pos2(ui.cursor().min.x, settings_top),
                 Vec2::new(ui.available_width(), layout_height),
@@ -205,7 +241,20 @@ impl CastApp {
 impl CastApp {
     pub(crate) fn draw_window(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
-        let dt = context.input(|input| input.stable_dt.clamp(0.001, 0.05));
+        let now = Instant::now();
+        let dt = self
+            .last_frame
+            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        #[cfg(windows)]
+        {
+            let text_focused = context.memory(|memory| {
+                memory
+                    .focused()
+                    .is_some_and(|id| self.field_ids.iter().any(|slot| *slot == Some(id)))
+            });
+            crate::TEXT_INPUT_FOCUSED.store(text_focused, std::sync::atomic::Ordering::SeqCst);
+        }
         self.card_impulse.target = 0.0;
         self.card_impulse.step(dt, 210.0, 18.0);
         let ctrl_v = context.input(|input| {
@@ -308,11 +357,7 @@ impl CastApp {
             0.2,
         );
         let error_extra = error_extra_raw.max(0.0);
-        let tab_target = match self.settings_tab {
-            0 => 385.0,
-            1 => 415.0,
-            _ => 680.0,
-        };
+        let tab_target = self.current_tab_height();
         let (tab_h, tab_active) = spring::spring_value(
             &context,
             egui::Id::unique("tab_h_spring"),
@@ -338,29 +383,14 @@ impl CastApp {
         let theme_animating = self.anim_primary != theme_def.primary
             || self.anim_secondary != theme_def.secondary
             || self.anim_eq != theme_def.eq;
-        let card_height = 81.0
-            + (tab_h - 81.0) * progress
-            + update_extra * (1.0 - progress)
-            + error_extra * (1.0 - progress);
-        let card_size = Vec2::new(345.0, card_height.max(52.0));
-        let compact_height = 81.0 + update_extra + error_extra;
-        let target_os_height = if tab_active {
-            tab_target.max(tab_h)
-        } else {
-            tab_target
-        };
-        let os_card_height = if self.show_settings || self.settings_progress > 0.01 {
-            if target_os_height >= self.os_card_height || !tab_active {
-                target_os_height
-            } else {
-                self.os_card_height
-            }
-        } else {
-            compact_height
-        };
-        self.os_card_height = os_card_height;
-        let os_card_size = Vec2::new(345.0, os_card_height);
-        let size = os_card_size + Vec2::splat(CARD_MARGIN * 2.0);
+        let progress_clamped = progress.clamp(0.0, 1.0);
+        let card_height = (81.0
+            + (tab_h - 81.0) * progress_clamped
+            + update_extra * (1.0 - progress_clamped)
+            + error_extra * (1.0 - progress_clamped))
+        .max(81.0);
+        let card_size = Vec2::new(345.0, card_height);
+        let size = card_size + Vec2::splat(CARD_MARGIN * 2.0);
         self.settings_morph_active = settings_active;
         if !self.positioned {
             if let Some(position) = self
@@ -389,7 +419,8 @@ impl CastApp {
             let size_desync = actual_size
                 .map(|actual| (size - actual).length() > 2.0)
                 .unwrap_or(false);
-            if self.base_ready
+            if !self.pos_dragging
+                && self.base_ready
                 && (self.show_settings || settings_active || self.settings_progress > 0.001)
             {
                 let monitor = context
@@ -409,22 +440,13 @@ impl CastApp {
                 };
                 let target = Rect::from_min_size(egui::pos2(new_x, new_y), size);
                 if self.synced_rect != Some(target) {
-                    let scale = frame
-                        .winit_window()
-                        .map(|window| window.scale_factor() as f32)
-                        .filter(|scale| *scale > 0.0)
-                        .unwrap_or_else(|| context.pixels_per_point());
-                    let applied = crate::set_window_pos_sync(target.min, size, scale);
-                    if !applied {
-                        context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target.min));
-                        context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                    }
+                    context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target.min));
                     self.synced_rect = Some(target);
                     self.expected_pos = Some(target.min);
                 }
                 self.window_size = size;
-            } else if size_changed || size_desync {
-                let mut applied_sync = false;
+            } else if (size_changed || size_desync) && !self.pos_dragging {
                 if size_changed {
                     if let Some(window) = frame.winit_window() {
                         if let Ok(outer) = window.outer_position() {
@@ -453,12 +475,9 @@ impl CastApp {
                                         (monitor.y - size.y - edge_pad).max(edge_pad),
                                     ),
                                 );
-                                applied_sync = crate::set_window_pos_sync(position, size, scale);
-                                if !applied_sync {
-                                    context.send_viewport_cmd(
-                                        egui::ViewportCommand::OuterPosition(position),
-                                    );
-                                }
+                                context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                    position,
+                                ));
                                 self.expected_pos = Some(position);
                             }
                         }
@@ -466,9 +485,7 @@ impl CastApp {
                 } else if let Some(expected) = self.expected_pos {
                     context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(expected));
                 }
-                if !applied_sync {
-                    context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                }
+                context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 self.window_size = size;
                 self.synced_rect = None;
             }
@@ -477,6 +494,13 @@ impl CastApp {
             settings_active || update_active || error_active || tab_active || theme_animating;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
+        }
+        if self
+            .wave_shock_at
+            .map(|at| at.elapsed() >= Duration::from_secs_f32(0.45))
+            .unwrap_or(false)
+        {
+            self.wave_shock_at = None;
         }
         let physics_active = !self.card_impulse.settled(0.002, 0.05)
             || self.backgrounds.motion.is_snapping()
@@ -487,16 +511,10 @@ impl CastApp {
             || self.wave_shock_at.is_some()
             || self.backgrounds.motion.edge_fx_active(Instant::now());
         let hovered = context.input(|input| input.pointer.interact_pos().is_some());
-        let repaint_ms = if animating {
-            8
-        } else if self.is_busy() || hovered || physics_active || self.pos_dragging {
-            16
-        } else {
-            33
-        };
-        if matches!(self.status, Status::Recording) {
+        if animating || physics_active || self.pos_dragging || matches!(self.status, Status::Recording) {
             context.request_repaint();
         } else {
+            let repaint_ms = if self.is_busy() || hovered { 16 } else { 33 };
             context.request_repaint_after(Duration::from_millis(repaint_ms));
         }
         let viewport_rect = ui.max_rect();
@@ -551,28 +569,72 @@ impl CastApp {
         if matches!(self.status, Status::Recording) {
             let lvl = self.current_level.clamp(0.0, 1.0);
             let time = context.input(|input| input.time) as f32;
-            let pulse = 0.5 + 0.5 * (time * 6.0).sin();
-            let glow_alpha = (36.0 + 44.0 * lvl * pulse) as u8;
-            let core_alpha = ((150.0 + 90.0 * lvl) * (0.75 + 0.25 * pulse)).clamp(0.0, 255.0) as u8;
-            let stroke_w = 1.2 + 0.7 * lvl * pulse;
-            fx_painter.rect_stroke(
-                visual_card.shrink(0.5),
-                CornerRadius::same(CARD_R),
-                Stroke::new(
-                    stroke_w + 2.2,
-                    Color32::from_rgba_unmultiplied(244, 63, 94, glow_alpha),
-                ),
-                egui::epaint::StrokeKind::Inside,
-            );
-            fx_painter.rect_stroke(
-                visual_card.shrink(0.5),
-                CornerRadius::same(CARD_R),
-                Stroke::new(
-                    stroke_w,
-                    Color32::from_rgba_unmultiplied(244, 63, 94, core_alpha),
-                ),
-                egui::epaint::StrokeKind::Inside,
-            );
+            let pulse = 0.5 + 0.5 * (time * 5.0).sin();
+            let perim_rect = visual_card.shrink(0.5);
+            let radius = CARD_R as f32;
+            let segments = 128usize;
+            let head = (time * 0.26).rem_euclid(1.0);
+            let coral = Color32::from_rgb(250, 110, 108);
+            let crimson = Color32::from_rgb(238, 88, 106);
+            let glint_white = Color32::from_rgb(255, 238, 232);
+            let mut mesh = egui::epaint::Mesh {
+                indices: Vec::with_capacity(segments * 18),
+                vertices: Vec::with_capacity((segments + 1) * 4),
+                texture_id: egui::TextureId::default(),
+            };
+            for i in 0..=segments {
+                let t = (i as f32 / segments as f32).rem_euclid(1.0);
+                let point = rounded_rect_point(perim_rect, radius, t);
+                let prev = rounded_rect_point(perim_rect, radius, t - 0.0015);
+                let next = rounded_rect_point(perim_rect, radius, t + 0.0015);
+                let delta = next - prev;
+                let tangent = if delta.length() > 0.0001 {
+                    delta.normalized()
+                } else {
+                    Vec2::new(1.0, 0.0)
+                };
+                let normal = Vec2::new(-tangent.y, tangent.x);
+                let phase = t * std::f32::consts::TAU;
+                let theme_t = 0.5 + 0.5 * (phase - time * 1.6).sin();
+                let theme_col = lerp_color(self.anim_primary, self.anim_secondary, theme_t);
+                let warm_t = 0.5 + 0.5 * (phase * 2.0 + time * 2.1).sin();
+                let record_col = lerp_color(coral, crimson, warm_t);
+                let accent_t = (0.56 + 0.14 * (phase * 2.0 - time * 2.4).sin()).clamp(0.0, 1.0);
+                let base_col = lerp_color(theme_col, record_col, accent_t);
+                let dist = ((t - head + 0.5).rem_euclid(1.0) - 0.5).abs();
+                let glint = (-(dist / 0.055).powi(2)).exp();
+                let halo = (-(dist / 0.14).powi(2)).exp();
+                let col_t = (0.28 * halo + 0.62 * glint).clamp(0.0, 1.0);
+                let color = lerp_color(base_col, glint_white, col_t);
+                let alpha = (140.0 + 42.0 * pulse + 34.0 * lvl + 85.0 * halo + 65.0 * glint)
+                    .clamp(0.0, 255.0);
+                let core_w = 0.65 + 0.35 * lvl + 0.4 * glint;
+                let half_w = 2.4 + 0.9 * lvl * pulse + 1.6 * halo + 0.7 * glint;
+                let offsets = [-half_w, -core_w, core_w, half_w];
+                let alphas = [0.0f32, alpha, alpha, 0.0f32];
+                for k in 0..4 {
+                    let pos = point + normal * offsets[k];
+                    let a = alphas[k].clamp(0.0, 255.0) as u8;
+                    let vertex_color =
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
+                    mesh.vertices.push(egui::epaint::Vertex::untextured(
+                        pos,
+                        vertex_color,
+                    ));
+                }
+                if i < segments {
+                    let b0 = (i * 4) as u32;
+                    let b1 = ((i + 1) * 4) as u32;
+                    for s in 0..3u32 {
+                        let a = b0 + s;
+                        let b = b0 + s + 1;
+                        let c = b1 + s;
+                        let d = b1 + s + 1;
+                        mesh.indices.extend_from_slice(&[a, b, c, b, d, c]);
+                    }
+                }
+            }
+            fx_painter.add(egui::epaint::Shape::mesh(mesh));
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
             ui.set_clip_rect(card_rect);
@@ -603,15 +665,14 @@ impl eframe::App for CastApp {
                 self.hide_window(context);
             }
         }
-        self.poll_hotkey(context);
+        self.poll_hotkey();
         if let Some(Err(error)) = self.recorder.poll_start() {
             if matches!(self.status, Status::Recording) {
                 self.status = Status::Error(error);
                 self.started_at = None;
             }
         }
-        self.poll_events(context);
-        self.poll_show(context);
+        self.poll_events();
         self.poll_instance_show(context);
         self.poll_tray(context);
         self.poll_updates(context);
@@ -654,6 +715,6 @@ impl eframe::App for CastApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+        egui::Rgba::TRANSPARENT.to_array()
     }
 }

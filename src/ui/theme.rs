@@ -13,7 +13,7 @@ pub const BTN: f32 = 24.0;
 pub const FIELD_H: f32 = 24.0;
 pub const LABEL_W: f32 = 76.0;
 pub const CARD_R: u8 = 16;
-pub const CARD_MARGIN: f32 = 6.0;
+pub const CARD_MARGIN: f32 = 0.0;
 
 #[derive(Clone, Copy, PartialEq)]
 
@@ -42,10 +42,10 @@ pub const THEMES: [ThemeDef; 4] = [
     },
     ThemeDef {
         id: "horizon",
-        name: "Горизонт",
-        primary: Color32::from_rgb(34, 211, 238),
-        secondary: Color32::from_rgb(99, 102, 241),
-        eq: Color32::from_rgb(125, 211, 252),
+        name: "Матрица",
+        primary: Color32::from_rgb(186, 196, 212),
+        secondary: Color32::from_rgb(72, 82, 98),
+        eq: Color32::from_rgb(232, 238, 248),
     },
     ThemeDef {
         id: "nebula",

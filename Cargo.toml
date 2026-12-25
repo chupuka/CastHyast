@@ -1,6 +1,6 @@
 [package]
 name = "cast-hyast"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 
 [dependencies]
@@ -11,7 +11,6 @@ cpal = "0.18"
 global-hotkey = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "multipart", "json", "socks"] }
 arboard = { version = "3", default-features = false }
-enigo = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tray-icon = { version = "0.28", default-features = false }
@@ -19,7 +18,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 winresource = "0.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 opt-level = 3
