@@ -1,5 +1,5 @@
 use super::keys::*;
-use super::tunnel::{set_state, spawn_ssh, TunnelCmd, TunnelState};
+use super::tunnel::{set_state, spawn_ssh, TunnelCmd, TunnelState, SSH_CONNECT_TIMEOUT_SECS};
 use crate::config::SshTunnelConfig;
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
@@ -83,9 +83,58 @@ fn spawn_attempt(
     )
 }
 
+fn short_error(message: &str, detail: &str) -> String {
+    let label = reason_label(&format!("{message} {detail}"));
+    if label.is_empty() {
+        message.to_string()
+    } else {
+        label
+    }
+}
+
+fn apply_reconnect(
+    state: &Arc<Mutex<TunnelState>>,
+    attempt: &mut u32,
+    message: String,
+    detail: String,
+    cfg: &mut Option<SshTunnelConfig>,
+    retry_at: &mut Option<Instant>,
+) {
+    let last_error = short_error(&message, &detail);
+    *attempt += 1;
+    if *attempt > MAX_RECONNECT_ATTEMPTS {
+        set_state(
+            state,
+            TunnelState::Failed {
+                message: format!(
+                    "Не удалось подключиться после {MAX_RECONNECT_ATTEMPTS} попыток: {last_error}"
+                ),
+                detail,
+            },
+        );
+        *cfg = None;
+        *retry_at = None;
+    } else {
+        set_state(
+            state,
+            TunnelState::Reconnecting {
+                attempt: *attempt,
+                last_error: Some(last_error),
+            },
+        );
+        *retry_at = Some(Instant::now() + backoff(*attempt));
+    }
+}
+
 fn tunnel_listening(port: u16) -> bool {
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn kill_child(child: &mut Option<Child>) {
@@ -103,6 +152,7 @@ pub(crate) fn run_loop(
 ) {
     let mut child: Option<Child> = None;
     let mut pending_port: Option<u16> = None;
+    let mut pending_since: Option<Instant> = None;
     let mut connected_since: Option<Instant> = None;
     let mut cfg: Option<SshTunnelConfig> = None;
     let mut attempt: u32 = 0;
@@ -121,6 +171,7 @@ pub(crate) fn run_loop(
                 TunnelCmd::Start(next_cfg) => {
                     kill_child(&mut child);
                     pending_port = None;
+                    pending_since = None;
                     connected_since = None;
                     cfg = Some(next_cfg);
                     attempt = 0;
@@ -130,6 +181,7 @@ pub(crate) fn run_loop(
                 TunnelCmd::Stop => {
                     kill_child(&mut child);
                     pending_port = None;
+                    pending_since = None;
                     connected_since = None;
                     cfg = None;
                     attempt = 0;
@@ -143,11 +195,13 @@ pub(crate) fn run_loop(
                 }
             }
         }
+        let mut expired_failure: Option<(String, String, ErrKind)> = None;
         if let Some(current) = child.as_mut() {
             match current.try_wait() {
                 Ok(Some(_)) => {
                     child = None;
                     pending_port = None;
+                    pending_since = None;
                     let stable = connected_since
                         .map(|since| since.elapsed() >= Duration::from_secs(60))
                         .unwrap_or(false);
@@ -178,9 +232,14 @@ pub(crate) fn run_loop(
                             }
                             _ => {
                                 if reconnect {
-                                    attempt += 1;
-                                    set_state(&state, TunnelState::Reconnecting { attempt });
-                                    retry_at = Some(Instant::now() + backoff(attempt));
+                                    apply_reconnect(
+                                        &state,
+                                        &mut attempt,
+                                        message,
+                                        detail,
+                                        &mut cfg,
+                                        &mut retry_at,
+                                    );
                                 } else {
                                     set_state(&state, TunnelState::Failed { message, detail });
                                     cfg = None;
@@ -199,15 +258,62 @@ pub(crate) fn run_loop(
                     }
                     if pending_port.is_some() && tunnel_listening(pending_port.unwrap()) {
                         let port = pending_port.take().unwrap();
+                        pending_since = None;
                         connected_since = Some(Instant::now());
                         set_state(&state, TunnelState::Connected { port });
                         attempt = 0;
+                    } else if pending_since
+                        .map(|since| {
+                            since.elapsed() >= Duration::from_secs(SSH_CONNECT_TIMEOUT_SECS)
+                        })
+                        .unwrap_or(false)
+                    {
+                        let _ = current.kill();
+                        let _ = current.wait();
+                        std::thread::sleep(Duration::from_millis(100));
+                        let text = take_errors(&errors);
+                        let detail = last_line(&text);
+                        let (mut message, kind) = classify(&text);
+                        if kind != ErrKind::Terminal {
+                            message = format!(
+                                "Не удалось подключиться к серверу за {SSH_CONNECT_TIMEOUT_SECS} секунд — проверьте хост, порт и сеть"
+                            );
+                        }
+                        expired_failure = Some((message, detail, kind));
                     }
                 }
                 Err(_) => {
                     child = None;
                     pending_port = None;
+                    pending_since = None;
                     connected_since = None;
+                }
+            }
+        }
+        if let Some((message, detail, kind)) = expired_failure {
+            child = None;
+            pending_port = None;
+            pending_since = None;
+            connected_since = None;
+            if cfg.is_some() {
+                let reconnect = cfg
+                    .as_ref()
+                    .map(|active| active.reconnect)
+                    .unwrap_or(false);
+                match kind {
+                    ErrKind::Terminal => {
+                        set_state(&state, TunnelState::Failed { message, detail });
+                        cfg = None;
+                        retry_at = None;
+                    }
+                    _ if reconnect => {
+                        apply_reconnect(&state, &mut attempt, message, detail, &mut cfg, &mut retry_at);
+                    }
+                    _ => {
+                        set_state(&state, TunnelState::Failed { message, detail });
+                        cfg = None;
+                        retry_at = None;
+                    }
                 }
             }
         }
@@ -219,13 +325,19 @@ pub(crate) fn run_loop(
                         Attempt::Running(process, port) => {
                             child = Some(process);
                             pending_port = Some(port);
+                            pending_since = Some(Instant::now());
                             retry_at = None;
                         }
                         Attempt::Retryable(message, detail) => {
                             if active_cfg.reconnect {
-                                attempt += 1;
-                                set_state(&state, TunnelState::Reconnecting { attempt });
-                                retry_at = Some(Instant::now() + backoff(attempt));
+                                apply_reconnect(
+                                    &state,
+                                    &mut attempt,
+                                    message,
+                                    detail,
+                                    &mut cfg,
+                                    &mut retry_at,
+                                );
                             } else {
                                 set_state(&state, TunnelState::Failed { message, detail });
                                 cfg = None;

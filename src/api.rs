@@ -4,18 +4,61 @@ use tokio::sync::mpsc;
 
 pub enum WorkerEvent {
     Stage(String),
+    Partial(String),
     Done(String),
     Failed(String),
 }
 
 const SYSTEM_PROMPT: &str = "Отредактируй голосовой ввод на русском языке: расставь знаки препинания и убери слова-паразиты, но строго сохраняй оригинальный стиль речи, сленг, мат и IT-англицизмы (не переводи их и не искажай). Верни только итоговый текст без пояснений";
 
+const REQUEST_TIMEOUT_SECS: u64 = 120;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+
+static CLIENT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, reqwest::Client)>>,
+> = std::sync::OnceLock::new();
+
+fn cached_client(key: &str) -> Option<reqwest::Client> {
+    let slot = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let guard = slot.lock().ok()?;
+    match &*guard {
+        Some((stored, client)) if stored == key => Some(client.clone()),
+        _ => None,
+    }
+}
+
+fn store_client(key: String, client: reqwest::Client) {
+    let slot = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((key, client));
+    }
+}
+
 pub async fn run(config: AppConfig, wav: Vec<u8>, events: mpsc::Sender<WorkerEvent>) {
-    let client = match build_client(&config) {
-        Ok(client) => client,
+    let (client, used_proxy) = match build_client(&config) {
+        Ok(client) => {
+            let used = matches!(effective_proxy(&config), Ok(Some(_)));
+            (client, used)
+        }
         Err(error) => {
-            let _ = events.send(WorkerEvent::Failed(error)).await;
-            return;
+            let tunnel_down = config.proxy_mode == ProxyMode::Builtin
+                && !crate::net::global_tunnel().tunnel_ready();
+            if !tunnel_down {
+                let _ = events.send(WorkerEvent::Failed(error)).await;
+                return;
+            }
+            let _ = events
+                .send(WorkerEvent::Stage(
+                    "SSH-прокси недоступен, отправляю напрямую...".to_string(),
+                ))
+                .await;
+            match build_client_direct(&config) {
+                Ok(client) => (client, false),
+                Err(_) => {
+                    let _ = events.send(WorkerEvent::Failed(error)).await;
+                    return;
+                }
+            }
         }
     };
     if config.whisper_api_key.trim().is_empty() {
@@ -27,9 +70,21 @@ pub async fn run(config: AppConfig, wav: Vec<u8>, events: mpsc::Sender<WorkerEve
         return;
     }
     let _ = events
-        .send(WorkerEvent::Stage("Распознаю...".to_string()))
+        .send(WorkerEvent::Stage("Отправляю...".to_string()))
         .await;
-    match transcribe(&client, &config, wav).await {
+    let first = transcribe(&client, &config, wav.clone(), &events).await;
+    let transcript = match first {
+        Ok(text) => Ok(text),
+        Err(error) if used_proxy => match build_client_direct(&config) {
+            Ok(direct) => match transcribe(&direct, &config, wav, &events).await {
+                Ok(text) => Ok(text),
+                Err(_) => Err(error),
+            },
+            Err(_) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    match transcript {
         Ok(raw) => {
             if raw.trim().is_empty() {
                 let _ = events
@@ -83,17 +138,60 @@ fn effective_proxy(config: &AppConfig) -> Result<Option<String>, String> {
 }
 
 pub(crate) fn build_client(config: &AppConfig) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(10))
-        .user_agent("CastHyast");
-    if let Some(proxy) = effective_proxy(config)? {
-        builder = builder
-            .proxy(reqwest::Proxy::all(proxy).map_err(|e| format!("Некорректный прокси: {e}"))?);
+    build_client_inner(config, true)
+}
+
+fn build_client_direct(config: &AppConfig) -> Result<reqwest::Client, String> {
+    build_client_inner(config, false)
+}
+
+fn build_client_inner(
+    config: &AppConfig,
+    use_proxy: bool,
+) -> Result<reqwest::Client, String> {
+    let proxy = if use_proxy {
+        effective_proxy(config)?
+    } else {
+        None
+    };
+    let key = match &proxy {
+        Some(value) => format!("proxy:{value}"),
+        None => "direct".to_string(),
+    };
+    if let Some(client) = cached_client(&key) {
+        return Ok(client);
     }
-    builder
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .tcp_nodelay(true)
+        .user_agent("CastHyast");
+    if let Some(value) = &proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(value.clone())
+                .map_err(|e| format!("Некорректный прокси: {}", error_chain(&e)))?,
+        );
+    }
+    let client = builder
         .build()
-        .map_err(|e| format!("Не удалось создать HTTP-клиент: {e}"))
+        .map_err(|e| format!("Не удалось создать HTTP-клиент: {}", error_chain(&e)))?;
+    store_client(key, client.clone());
+    Ok(client)
+}
+
+pub(crate) fn build_download_client(config: &AppConfig, use_proxy: bool) -> Result<reqwest::Client, String> {
+    let proxy = if use_proxy { effective_proxy(config).ok().flatten() } else { None };
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .tcp_nodelay(true)
+        .user_agent("CastHyast");
+    if let Some(value) = &proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(value.clone())
+                .map_err(|e| format!("Некорректный прокси: {}", error_chain(&e)))?,
+        );
+    }
+    builder.build().map_err(|e| format!("Не удалось создать HTTP-клиент: {}", error_chain(&e)))
 }
 
 pub async fn fetch_exit_ip(config: &AppConfig) -> Result<String, String> {
@@ -102,14 +200,14 @@ pub async fn fetch_exit_ip(config: &AppConfig) -> Result<String, String> {
         .get("https://api.ipify.org")
         .send()
         .await
-        .map_err(|e| format!("Не удалось выполнить проверку: {e}"))?;
+        .map_err(|e| format!("Не удалось выполнить проверку: {}", error_chain(&e)))?;
     if !response.status().is_success() {
         return Err(format!("Сервер проверки вернул {}", response.status()));
     }
     let text = response
         .text()
         .await
-        .map_err(|e| format!("Не удалось прочитать ответ проверки: {e}"))?;
+        .map_err(|e| format!("Не удалось прочитать ответ проверки: {}", error_chain(&e)))?;
     let ip = text.trim();
     if ip.is_empty() || ip.len() > 64 {
         return Err("Некорректный ответ сервера проверки".to_string());
@@ -121,11 +219,12 @@ async fn transcribe(
     client: &reqwest::Client,
     config: &AppConfig,
     wav: Vec<u8>,
+    events: &mpsc::Sender<WorkerEvent>,
 ) -> Result<String, String> {
     let part = reqwest::multipart::Part::bytes(wav)
         .file_name("audio.wav")
         .mime_str("audio/wav")
-        .map_err(|e| format!("Не удалось подготовить аудио: {e}"))?;
+        .map_err(|e| format!("Не удалось подготовить аудио: {}", error_chain(&e)))?;
     let form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", config.whisper_model.clone())
@@ -137,7 +236,10 @@ async fn transcribe(
         .multipart(form)
         .send()
         .await
-        .map_err(|e| format!("Запрос Whisper не выполнен: {e}"))?;
+        .map_err(|e| format!("Запрос Whisper не выполнен: {}", error_chain(&e)))?;
+    let _ = events
+        .send(WorkerEvent::Stage("Распознаю...".to_string()))
+        .await;
     if !response.status().is_success() {
         let status = response.status();
         return Err(format!(
@@ -148,7 +250,7 @@ async fn transcribe(
     let value: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("Некорректный ответ Whisper: {e}"))?;
+        .map_err(|e| format!("Некорректный ответ Whisper: {}", error_chain(&e)))?;
     Ok(value
         .get("text")
         .and_then(|t| t.as_str())
@@ -181,7 +283,7 @@ async fn refine(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Запрос редактора не выполнен: {e}"))?;
+        .map_err(|e| format!("Запрос редактора не выполнен: {}", error_chain(&e)))?;
     if !response.status().is_success() {
         let status = response.status();
         return Err(format!(
@@ -192,7 +294,7 @@ async fn refine(
     let value: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("Некорректный ответ редактора: {e}"))?;
+        .map_err(|e| format!("Некорректный ответ редактора: {}", error_chain(&e)))?;
     let content = value
         .get("choices")
         .and_then(|c| c.get(0))
@@ -224,6 +326,17 @@ fn endpoint(base: &str, path: &str) -> String {
         base = format!("{base}/v1");
     }
     format!("{base}{suffix}")
+}
+
+pub(crate) fn error_chain<E: std::error::Error>(error: &E) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message.chars().take(1_200).collect()
 }
 
 fn short(text: &str) -> String {

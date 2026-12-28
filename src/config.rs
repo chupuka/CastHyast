@@ -38,6 +38,27 @@ impl Default for SshTunnelConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsrMode {
+    #[serde(rename = "local_tinyasr")]
+    LocalTinyAsr,
+    #[serde(rename = "cloud_api")]
+    CloudApi,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TinyAsrMode {
+    #[default]
+    #[serde(rename = "batch")]
+    Batch,
+    #[serde(rename = "stream")]
+    Stream,
+}
+
+fn d_asr_mode() -> AsrMode {
+    AsrMode::CloudApi
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordMode {
     #[default]
@@ -98,6 +119,10 @@ pub struct AppConfig {
     pub hotkey: String,
     #[serde(default)]
     pub mode: RecordMode,
+    #[serde(default = "d_asr_mode")]
+    pub asr_mode: AsrMode,
+    #[serde(default)]
+    pub tinyasr_mode: TinyAsrMode,
     #[serde(default = "d_true")]
     pub auto_insert: bool,
     #[serde(default = "d_true")]
@@ -127,6 +152,8 @@ impl Default for AppConfig {
             theme: d_theme(),
             hotkey: d_hk(),
             mode: RecordMode::Toggle,
+            asr_mode: d_asr_mode(),
+            tinyasr_mode: TinyAsrMode::Batch,
             auto_insert: true,
             close_to_tray: true,
             mic_device: String::new(),

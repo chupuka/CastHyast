@@ -4,19 +4,6 @@ use super::theme::FIELD_H;
 use super::widgets::{draw_spinner, glass_frame, glass_rect, text_width};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2};
 
-pub fn proxy_badge(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 15.0), Sense::hover());
-    let painter = ui.painter().clone();
-    glass_rect(&painter, rect, 7, Color32::from_white_alpha(13), 32);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "PROXY",
-        FontId::monospace(8.5),
-        Color32::from_rgba_unmultiplied(190, 200, 220, 205),
-    );
-}
-
 pub fn row_label_w(ui: &mut egui::Ui, label: &str, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, FIELD_H), Sense::hover());
     ui.painter().text(
@@ -55,7 +42,7 @@ pub fn glass_input(
             let field_w = (ui.available_width() - ui.spacing().item_spacing.x - 2.0).max(10.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(field_w, FIELD_H), Sense::hover());
             let painter = ui.painter().clone();
-            painter.rect_filled(rect, CornerRadius::same(7), Color32::from_black_alpha(75));
+            painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(75));
             let paste_event_text = ui.ctx().input(|input| {
                 input.events.iter().find_map(|event| match event {
                     egui::Event::Paste(text) => Some(text.clone()),
@@ -123,7 +110,7 @@ pub fn glass_input(
             );
             painter.rect_stroke(
                 rect.shrink(0.5),
-                CornerRadius::same(7),
+                CornerRadius::same(8),
                 Stroke::new(
                     1.0,
                     Color32::from_white_alpha((24.0 + 46.0 * focus_t) as u8),
@@ -157,7 +144,7 @@ pub fn glass_input(
                 glass_rect(
                     &painter,
                     btn_rect,
-                    6,
+                    8,
                     Color32::from_white_alpha((12.0 + 14.0 * hover_t) as u8),
                     (22.0 + 23.0 * hover_t) as u8,
                 );
@@ -207,7 +194,7 @@ pub fn section_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
     let response = egui::Frame::NONE
         .fill(Color32::from_black_alpha(85))
         .stroke(Stroke::new(1.0, Color32::from_black_alpha(110)))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(10)
         .outer_margin(egui::Margin {
             left: 2,

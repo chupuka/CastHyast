@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::RecordMode;
-use egui::{Align2, Color32, FontId, RichText};
+use egui::{Align2, Color32, FontId};
 
 impl CastApp {
     pub(crate) fn draw_system_tab(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
@@ -287,7 +287,7 @@ impl CastApp {
                 let (hotkey_resp, hotkey_rect) = glass_frame(
                     ui,
                     Vec2::new(right_w, FIELD_H),
-                    7,
+                    8,
                     "hotkey_cycle",
                     false,
                     14,
@@ -381,26 +381,12 @@ impl CastApp {
             if !self.hotkey_error.is_empty() {
                 let hotkey_error = self.hotkey_error.clone();
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(hotkey_error)
-                            .size(12.0)
-                            .color(Color32::from_rgb(248, 113, 113)),
-                    )
-                    .wrap(),
-                );
+                let _ = error_pill(ui, "system_hotkey_error", &hotkey_error);
             }
             if !self.tray_error.is_empty() {
                 let tray_error = format!("Трей: {}", self.tray_error);
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(tray_error)
-                            .size(12.0)
-                            .color(Color32::from_rgb(248, 180, 113)),
-                    )
-                    .wrap(),
-                );
+                let _ = error_pill(ui, "system_tray_error", &tray_error);
             }
         });
     }

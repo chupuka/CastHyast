@@ -19,6 +19,8 @@ pub enum IconKind {
     Key,
     Globe,
     Lock,
+    Shield,
+    Trash,
 }
 
 pub enum BtnContent<'a> {
@@ -330,6 +332,24 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
                 previous = Some(point);
             }
             painter.circle_filled(center + Vec2::new(0.0, 1.6), 1.4, color);
+        }
+        IconKind::Shield => {
+            icon_line(painter, center + Vec2::new(0.0, -5.5), center + Vec2::new(4.2, -3.8), 1.35, color);
+            icon_line(painter, center + Vec2::new(4.2, -3.8), center + Vec2::new(4.2, 0.5), 1.35, color);
+            icon_line(painter, center + Vec2::new(4.2, 0.5), center + Vec2::new(0.0, 5.5), 1.35, color);
+            icon_line(painter, center + Vec2::new(0.0, 5.5), center + Vec2::new(-4.2, 0.5), 1.35, color);
+            icon_line(painter, center + Vec2::new(-4.2, 0.5), center + Vec2::new(-4.2, -3.8), 1.35, color);
+            icon_line(painter, center + Vec2::new(-4.2, -3.8), center + Vec2::new(0.0, -5.5), 1.35, color);
+            icon_line(painter, center + Vec2::new(-1.8, 0.0), center + Vec2::new(-0.6, 1.4), 1.35, color);
+            icon_line(painter, center + Vec2::new(-0.6, 1.4), center + Vec2::new(1.9, -1.4), 1.35, color);
+        }
+        IconKind::Trash => {
+            icon_line(painter, center + Vec2::new(-4.5, -2.5), center + Vec2::new(4.5, -2.5), 1.35, color);
+            icon_line(painter, center + Vec2::new(-2.8, -2.5), center + Vec2::new(-2.4, 5.0), 1.35, color);
+            icon_line(painter, center + Vec2::new(2.8, -2.5), center + Vec2::new(2.4, 5.0), 1.35, color);
+            icon_line(painter, center + Vec2::new(-2.4, 5.0), center + Vec2::new(2.4, 5.0), 1.35, color);
+            icon_line(painter, center + Vec2::new(-1.8, -4.8), center + Vec2::new(1.8, -4.8), 1.35, color);
+            icon_line(painter, center + Vec2::new(0.0, -4.8), center + Vec2::new(0.0, -2.5), 1.35, color);
         }
         IconKind::Check => {
             icon_line(

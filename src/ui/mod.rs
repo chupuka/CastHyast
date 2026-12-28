@@ -1,6 +1,8 @@
+pub mod anim;
 pub mod backgrounds;
 pub mod classic;
 pub mod effects;
+pub mod error_pill;
 pub mod header;
 pub mod icons;
 pub mod input;
@@ -8,16 +10,19 @@ pub mod motion;
 pub mod nebula;
 pub mod settings;
 pub mod settings_llm;
+pub mod settings_local;
 pub mod settings_network;
 pub mod settings_system;
 pub mod settings_updates;
 pub mod settings_whisper;
 pub mod spring;
+pub mod stream_text;
 pub mod state;
 pub mod theme;
 pub mod wave;
 pub mod widgets;
 
+pub use error_pill::error_pill;
 pub use icons::{draw_icon, IconKind};
 pub use input::*;
 pub use state::CastApp;
@@ -43,23 +48,7 @@ pub(crate) fn is_groq_base_url(url: &str) -> bool {
 
 impl CastApp {
     fn current_tab_height(&self) -> f32 {
-        match self.settings_tab {
-            0 => {
-                if is_groq_base_url(&self.config.whisper_base_url) {
-                    320.0
-                } else {
-                    286.0
-                }
-            }
-            1 => {
-                if is_groq_base_url(&self.config.llm_base_url) {
-                    380.0
-                } else {
-                    320.0
-                }
-            }
-            _ => 680.0,
-        }
+        self.measured_card_height
     }
 
     pub(crate) fn draw(&mut self, ui: &mut egui::Ui, card_rect: Rect) {
@@ -181,6 +170,7 @@ impl CastApp {
         self.draw_header(ui, fade_factor);
         ui.add_space(6.0);
         self.draw_wave(ui, card_rect);
+        self.draw_stream_text(ui);
         self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
         if self.update_version.is_some() {
@@ -227,13 +217,17 @@ impl CastApp {
                 egui::pos2(ui.cursor().min.x, settings_top),
                 Vec2::new(ui.available_width(), layout_height),
             );
+            let clip_bottom = (card_rect.bottom() - 8.0).max(settings_top + 24.0);
             let clip_rect = Rect::from_min_max(
-                egui::pos2(card_rect.left(), settings_top),
-                egui::pos2(card_rect.right(), card_rect.bottom()),
+                egui::pos2(card_rect.left() + 10.0, settings_top),
+                egui::pos2(card_rect.right() - 10.0, clip_bottom),
             );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(layout_rect), |ui| {
-                self.draw_settings(ui, settings_alpha, clip_rect);
+            let rendered = ui.scope_builder(egui::UiBuilder::new().max_rect(layout_rect), |ui| {
+                self.draw_settings(ui, settings_alpha, clip_rect)
             });
+            if self.show_settings {
+                self.measured_card_height = (rendered.inner - card_rect.top() + 14.0).max(120.0);
+            }
         }
     }
 }
@@ -334,14 +328,11 @@ impl CastApp {
             0.2,
         );
         let update_extra = update_extra_raw.max(0.0);
-        let error_target = if !self.show_settings {
-            match &self.status {
-                Status::Error(error) => {
-                    let chars = error.chars().count() as f32;
-                    let lines = (chars / 62.0).ceil().max(1.0);
-                    22.0 + lines * 14.0
-                }
-                _ => 0.0,
+        let error_target = if !self.show_settings && matches!(self.status, Status::Error(_)) {
+            if self.last_audio_wav.is_some() {
+                61.0
+            } else {
+                33.0
             }
         } else {
             0.0
@@ -357,14 +348,38 @@ impl CastApp {
             0.2,
         );
         let error_extra = error_extra_raw.max(0.0);
-        let tab_target = self.current_tab_height();
+        let stream_target = if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr
+            && self.config.tinyasr_mode == crate::config::TinyAsrMode::Stream
+            && matches!(self.status, Status::Recording)
+            && !self.show_settings
+        {
+            29.0
+        } else {
+            0.0
+        };
+        let (stream_extra_raw, stream_active) = spring::spring_value(
+            &context,
+            egui::Id::unique("stream_extra_spring"),
+            stream_target,
+            dt,
+            210.0,
+            24.0,
+            0.05,
+            0.2,
+        );
+        let stream_extra = stream_extra_raw.max(0.0);
+        let monitor_h = context
+            .input(|input| input.viewport().monitor_size)
+            .map(|size| size.y)
+            .unwrap_or(900.0);
+        let tab_target = self.current_tab_height().min((monitor_h - 48.0).max(220.0));
         let (tab_h, tab_active) = spring::spring_value(
             &context,
             egui::Id::unique("tab_h_spring"),
             tab_target,
             dt,
-            190.0,
-            23.0,
+            230.0,
+            26.0,
             0.1,
             0.5,
         );
@@ -387,11 +402,13 @@ impl CastApp {
         let card_height = (81.0
             + (tab_h - 81.0) * progress_clamped
             + update_extra * (1.0 - progress_clamped)
-            + error_extra * (1.0 - progress_clamped))
+            + error_extra * (1.0 - progress_clamped)
+            + stream_extra * (1.0 - progress_clamped))
         .max(81.0);
         let card_size = Vec2::new(345.0, card_height);
         let size = card_size + Vec2::splat(CARD_MARGIN * 2.0);
         self.settings_morph_active = settings_active;
+        let mut window_resizing = false;
         if !self.positioned {
             if let Some(position) = self
                 .saved_position(frame)
@@ -415,83 +432,52 @@ impl CastApp {
                     inner.height as f32 / scale,
                 ))
             });
-            let size_changed = (size - self.window_size).length() > 0.6;
+            let size_changed = (size - self.window_size).length() > 0.05;
             let size_desync = actual_size
-                .map(|actual| (size - actual).length() > 2.0)
+                .map(|actual| (size - actual).length() > 1.5)
                 .unwrap_or(false);
-            if !self.pos_dragging
-                && self.base_ready
-                && (self.show_settings || settings_active || self.settings_progress > 0.001)
-            {
-                let monitor = context
-                    .input(|input| input.viewport().monitor_size)
-                    .unwrap_or(Vec2::new(1920.0, 1080.0));
-                let width = self.base_rect.width();
-                let new_x = self
-                    .base_rect
-                    .left()
-                    .clamp(14.0, (monitor.x - width - 14.0).max(14.0));
-                let new_y = if self.expand_up {
-                    (self.base_rect.bottom() - size.y).max(14.0)
-                } else {
-                    self.base_rect
-                        .top()
-                        .min((monitor.y - size.y - 14.0).max(14.0))
-                };
-                let target = Rect::from_min_size(egui::pos2(new_x, new_y), size);
-                if self.synced_rect != Some(target) {
-                    context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                    context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target.min));
-                    self.synced_rect = Some(target);
-                    self.expected_pos = Some(target.min);
-                }
-                self.window_size = size;
-            } else if (size_changed || size_desync) && !self.pos_dragging {
-                if size_changed {
-                    if let Some(window) = frame.winit_window() {
-                        if let Ok(outer) = window.outer_position() {
-                            let outer_size = window.outer_size();
-                            let scale = window.scale_factor() as f32;
-                            if scale > 0.0 {
-                                let cur_x = outer.x as f32 / scale;
-                                let cur_top = outer.y as f32 / scale;
-                                let cur_bottom = cur_top + outer_size.height as f32 / scale;
-                                let monitor = context
-                                    .input(|input| input.viewport().monitor_size)
-                                    .unwrap_or(Vec2::new(1024.0, 768.0));
-                                let edge_pad = 14.0 - CARD_MARGIN;
-                                let new_y = if cur_top > monitor.y * 0.5 {
-                                    cur_bottom - size.y
-                                } else {
-                                    cur_top
-                                };
-                                let position = egui::pos2(
-                                    cur_x.clamp(
-                                        edge_pad,
-                                        (monitor.x - size.x - edge_pad).max(edge_pad),
-                                    ),
-                                    new_y.clamp(
-                                        edge_pad,
-                                        (monitor.y - size.y - edge_pad).max(edge_pad),
-                                    ),
-                                );
+            window_resizing = size_desync;
+            if (size_changed || size_desync) && !self.pos_dragging {
+                if let Some(window) = frame.winit_window() {
+                    let scale = window.scale_factor() as f32;
+                    if scale > 0.0 {
+                        let outer = window.outer_position().ok().map(|pos| {
+                            egui::pos2(pos.x as f32 / scale, pos.y as f32 / scale)
+                        });
+                        let outer_h = window.outer_size().height as f32 / scale;
+                        if let Some(cur) = outer {
+                            let new_y = if self.expand_up {
+                                cur.y + outer_h - size.y
+                            } else {
+                                cur.y
+                            };
+                            let new_pos = egui::pos2(cur.x, new_y);
+                            if (new_pos - cur).length() > 0.25 {
                                 context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                                    position,
+                                    new_pos,
                                 ));
-                                self.expected_pos = Some(position);
+                                self.expected_pos = Some(new_pos);
+                                self.last_polled_pos = Some(new_pos);
                             }
+                        } else if let Some(expected) = self.expected_pos {
+                            context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                expected,
+                            ));
                         }
                     }
-                } else if let Some(expected) = self.expected_pos {
-                    context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(expected));
                 }
                 context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 self.window_size = size;
                 self.synced_rect = None;
             }
         }
-        let animating =
-            settings_active || update_active || error_active || tab_active || theme_animating;
+        let animating = settings_active
+            || update_active
+            || error_active
+            || stream_active
+            || tab_active
+            || theme_animating
+            || window_resizing;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
         }
@@ -668,11 +654,17 @@ impl eframe::App for CastApp {
         self.poll_hotkey();
         if let Some(Err(error)) = self.recorder.poll_start() {
             if matches!(self.status, Status::Recording) {
+                if let Some(handle) = self.stream_handle.take() {
+                    handle.cancel();
+                }
+                self.stream_text.clear();
+                self.events = None;
                 self.status = Status::Error(error);
                 self.started_at = None;
             }
         }
         self.poll_events();
+        self.poll_local_stream();
         self.poll_instance_show(context);
         self.poll_tray(context);
         self.poll_updates(context);
@@ -689,7 +681,7 @@ impl eframe::App for CastApp {
         }
         self.update_tray_icon();
         self.track_position(context, frame);
-        if matches!(self.status, Status::Recording) && !self.hidden {
+        if matches!(self.status, Status::Recording | Status::Busy(_)) && !self.hidden {
             context.request_repaint();
         }
         if self.hidden {

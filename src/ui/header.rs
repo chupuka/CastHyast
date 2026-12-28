@@ -1,3 +1,4 @@
+use super::error_pill::error_pill;
 use super::*;
 use egui::{FontId, RichText};
 use std::fmt::Write as _;
@@ -13,7 +14,7 @@ impl CastApp {
             Status::Recording => "Слушаю...",
             Status::Busy(stage) => stage.as_str(),
             Status::Done => "Готово",
-            Status::Error(_) => "Ошибка",
+            Status::Error(_) => "Готов к записи",
         }
     }
 
@@ -30,41 +31,77 @@ impl CastApp {
     pub(crate) fn draw_dot(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::hover());
         let time = ui.ctx().input(|input| input.time) as f32;
-        let (color, radius) = match &self.status {
-            Status::Recording => (
-                C_RED,
-                4.0 + (time * 4.0).sin() * 0.6 + self.current_level * 1.6,
-            ),
-            Status::Busy(_) => (C_BLUE, 4.0),
-            Status::Done => (C_GREEN, 4.0),
-            Status::Error(_) => (C_RED, 4.0),
-            Status::Idle => (C_DOT_IDLE, 4.0),
-        };
+        let recording_t = ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id("dot_glow_recording"),
+            matches!(self.status, Status::Recording),
+            0.22,
+        );
+        let busy_t = ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id("dot_glow_busy"),
+            matches!(self.status, Status::Busy(_)),
+            0.22,
+        );
         let painter = ui.painter();
-        match &self.status {
-            Status::Recording => {
-                let lvl = self.current_level;
-                let ring_radius = 6.5 + lvl * 3.5 + (time * 3.5).sin() * (0.6 + lvl);
-                let alpha =
-                    (95.0 + lvl * 120.0 + 25.0 * (time * 3.5).sin()).clamp(30.0, 225.0) as u8;
-                painter.circle_stroke(
+        if recording_t > 0.01 {
+            let lvl = self.current_level.clamp(0.0, 1.0);
+            let breath = 0.5 + 0.5 * (time * 4.2).sin();
+            let glow = (recording_t * (0.65 + 0.35 * breath + 0.35 * lvl)).clamp(0.0, 1.3);
+            for layer in 0..7 {
+                let k = layer as f32 / 6.0;
+                let r = 6.0 + (1.0 - k) * (9.0 + 3.0 * breath + lvl * 3.0);
+                let alpha = ((1.0 - k).powi(2) * 26.0 * glow) as u8;
+                painter.circle_filled(
                     rect.center(),
-                    ring_radius,
-                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(244, 63, 94, alpha)),
+                    r,
+                    Color32::from_rgba_unmultiplied(250, 96, 108, alpha),
                 );
             }
-            Status::Busy(_) => {
-                let ring_radius = 7.0 + 1.2 * (time * 2.4).sin();
-                let alpha = (90.0 + 60.0 * (time * 2.4).sin()).clamp(20.0, 160.0) as u8;
-                painter.circle_stroke(
-                    rect.center(),
-                    ring_radius,
-                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(139, 110, 255, alpha)),
-                );
-            }
-            _ => {}
         }
-        painter.circle_filled(rect.center(), radius, color);
+        if busy_t > 0.01 {
+            let breath = 0.5 + 0.5 * (time * 3.2).sin();
+            for layer in 0..7 {
+                let k = layer as f32 / 6.0;
+                let r = 5.0 + (1.0 - k) * (10.0 + 3.0 * breath);
+                let alpha = ((1.0 - k).powi(2) * 24.0 * busy_t) as u8;
+                painter.circle_filled(
+                    rect.center(),
+                    r,
+                    Color32::from_rgba_unmultiplied(139, 110, 255, alpha),
+                );
+            }
+        }
+        let radius = match &self.status {
+            Status::Recording => 4.2 + self.current_level * 1.4 + (time * 4.0).sin() * 0.3,
+            _ => 4.0,
+        };
+        if recording_t > 0.01 {
+            let lvl = self.current_level;
+            let ring_radius = 6.5 + lvl * 3.5 + (time * 3.5).sin() * (0.6 + lvl);
+            let alpha = ((95.0 + lvl * 120.0 + 25.0 * (time * 3.5).sin()) * recording_t)
+                .clamp(0.0, 225.0) as u8;
+            painter.circle_stroke(
+                rect.center(),
+                ring_radius,
+                Stroke::new(1.3, Color32::from_rgba_unmultiplied(244, 63, 94, alpha)),
+            );
+        }
+        if busy_t > 0.01 {
+            let ring_radius = 7.0 + 1.2 * (time * 2.4).sin();
+            let alpha = ((90.0 + 60.0 * (time * 2.4).sin()) * busy_t).clamp(0.0, 160.0) as u8;
+            painter.circle_stroke(
+                rect.center(),
+                ring_radius,
+                Stroke::new(1.3, Color32::from_rgba_unmultiplied(139, 110, 255, alpha)),
+            );
+        }
+        let base_color = match &self.status {
+            Status::Recording => C_RED,
+            Status::Busy(_) => C_BLUE,
+            Status::Done => C_GREEN,
+            Status::Error(_) => C_RED,
+            Status::Idle => C_DOT_IDLE,
+        };
+        painter.circle_filled(rect.center(), radius, base_color);
         if matches!(self.status, Status::Recording) {
             painter.circle_filled(
                 rect.center(),
@@ -79,40 +116,21 @@ impl CastApp {
             return;
         };
         let error = error.clone();
+        let can_retry = self.last_audio_wav.is_some();
+        let mut retry_clicked = false;
         ui.add_space(5.0);
-        let width = ui.available_width();
-        let frame = egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(239, 68, 68, 65),
-            ))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.set_width((width - 16.0).max(10.0));
-                ui.set_max_width((width - 16.0).max(10.0));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(error.as_str())
-                            .size(11.5)
-                            .color(Color32::from_rgb(252, 165, 165)),
-                    )
-                    .wrap(),
-                );
+        let _ = error_pill(ui, "main_error_pill", &error);
+        if can_retry {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if text_button(ui, "Повторить", "error_retry_btn").clicked() {
+                    retry_clicked = true;
+                }
             });
-        let response = ui
-            .interact(
-                frame.response.rect,
-                ui.scope_id().with("error_plaquette_click"),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Нажмите, чтобы скопировать ошибку");
-        if response.clicked() {
-            ui.ctx().copy_text(error);
-            self.status = Status::Idle;
-            self.card_impulse.impulse(8.0);
+        }
+        if retry_clicked {
+            self.retry_last_audio();
         }
     }
 

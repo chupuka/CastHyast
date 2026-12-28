@@ -44,9 +44,17 @@ impl CastApp {
                                 None => format!(":{port}"),
                             },
                         ),
-                        crate::net::TunnelState::Reconnecting { attempt } => (
+                        crate::net::TunnelState::Reconnecting {
+                            attempt,
+                            last_error,
+                        } => (
                             Color32::from_rgb(248, 180, 113),
-                            format!("Переподключение · попытка {attempt}"),
+                            match last_error {
+                                Some(reason) if !reason.is_empty() => {
+                                    format!("Переподключение ({attempt}): {reason}")
+                                }
+                                _ => format!("Переподключение · попытка {attempt}"),
+                            },
                         ),
                         crate::net::TunnelState::Failed { message, detail: _ } => {
                             (C_RED, format!("Ошибка: {message}"))
@@ -221,6 +229,19 @@ impl CastApp {
                         ui.ctx().request_repaint();
                     }
                 });
+                if !connected
+                    && !busy
+                    && !matches!(state, crate::net::TunnelState::Failed { .. })
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Туннель не подключён — при записи запрос будет отправлен напрямую",
+                        )
+                        .size(11.5)
+                        .color(Color32::from_rgb(248, 180, 113)),
+                    );
+                }
             }
             ui.add_space(4.0);
             match self.config.proxy_mode {
@@ -247,14 +268,14 @@ impl CastApp {
                 ProxyMode::Builtin => {
                     let tunnel = crate::net::global_tunnel();
                     let state = tunnel.state();
-                    if let crate::net::TunnelState::Failed { detail, .. } = &state {
-                        if !detail.is_empty() {
-                            ui.label(
-                                RichText::new(detail.as_str())
-                                    .font(FontId::monospace(10.5))
-                                    .color(Color32::from_gray(165)),
-                            );
-                        }
+                    if let crate::net::TunnelState::Failed { message, detail } = &state {
+                        ui.add_space(4.0);
+                        let full = if detail.trim().is_empty() {
+                            message.clone()
+                        } else {
+                            format!("{message}: {detail}")
+                        };
+                        let _ = error_pill(ui, "ssh_tunnel_failed_pill", &full);
                     }
                     ui.add_space(4.0);
                     let valid = !self.config.ssh.host.trim().is_empty()
@@ -431,25 +452,12 @@ impl CastApp {
                     }
                     if !valid {
                         ui.add_space(6.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Заполните хост и пользователя")
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(248, 113, 113)),
-                            )
-                            .truncate(),
-                        );
+                        let _ = error_pill(ui, "ssh_invalid_pill", "Заполните хост и пользователя");
                     }
                     if !self.ssh_notice.is_empty() {
+                        let ssh_notice = self.ssh_notice.clone();
                         ui.add_space(6.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(self.ssh_notice.as_str())
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(248, 113, 113)),
-                            )
-                            .truncate(),
-                        );
+                        let _ = error_pill(ui, "ssh_notice_pill", &ssh_notice);
                     }
                     egui::CollapsingHeader::new("Расширенные")
                         .default_open(false)

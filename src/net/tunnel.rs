@@ -6,12 +6,17 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
+pub(crate) const SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TunnelState {
     Stopped,
     Starting,
     Connected { port: u16 },
-    Reconnecting { attempt: u32 },
+    Reconnecting {
+        attempt: u32,
+        last_error: Option<String>,
+    },
     Failed { message: String, detail: String },
 }
 
@@ -60,6 +65,18 @@ impl SshTunnel {
     pub fn connected_port(&self) -> Option<u16> {
         match self.state() {
             TunnelState::Connected { port } => Some(port),
+            _ => None,
+        }
+    }
+
+    pub fn tunnel_ready(&self) -> bool {
+        self.connected_port().is_some()
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        match self.state() {
+            TunnelState::Reconnecting { last_error, .. } => last_error,
+            TunnelState::Failed { message, .. } => Some(message),
             _ => None,
         }
     }
@@ -188,7 +205,9 @@ pub(crate) fn spawn_ssh(
         .arg("-o")
         .arg("ServerAliveCountMax=3")
         .arg("-o")
-        .arg("ConnectTimeout=10")
+        .arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"))
+        .arg("-o")
+        .arg("ConnectionAttempts=1")
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new")
         .arg(format!("{}@{}", cfg.user.trim(), cfg.host.trim()))

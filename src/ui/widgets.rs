@@ -224,8 +224,8 @@ pub fn chip_button(ui: &mut egui::Ui, label: &str, active: bool, salt: &str) -> 
         ui,
         salt,
         BtnContent::Text(label),
-        Vec2::new(w, 22.0),
-        6,
+        Vec2::new(w, 24.0),
+        8,
         active,
         12,
         false,
@@ -345,21 +345,22 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
     );
     let pill = Rect::from_center_size(
         egui::pos2(center_x, rect.center().y),
-        Vec2::new(pill_w, 24.0),
+        Vec2::new(pill_w, BTN - 4.0),
     );
-    glass_rect(&painter, pill, 6, Color32::from_white_alpha(24), 45);
+    glass_rect(&painter, pill, 8, Color32::from_white_alpha(24), 45);
     for (index, label) in ["Whisper", "Редактор LLM", "Система"].iter().enumerate() {
         let center = egui::pos2(rect.left() + seg_w * (index as f32 + 0.5), rect.center().y);
+        let active_t = ui.ctx().animate_bool_with_time(
+            egui::Id::unique(("seg_tab_color", index)),
+            *tab == index as u8,
+            0.18,
+        );
         painter.text(
             center,
             Align2::CENTER_CENTER,
             *label,
             FontId::proportional(12.0),
-            if *tab == index as u8 {
-                C_TEXT
-            } else {
-                Color32::from_gray(160)
-            },
+            lerp_color(Color32::from_gray(160), C_TEXT, active_t),
         );
         let seg = Rect::from_min_size(
             egui::pos2(rect.left() + seg_w * index as f32, rect.top()),
@@ -372,6 +373,70 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
             *tab = index as u8;
         }
     }
+}
+
+pub fn text_segmented(
+    ui: &mut egui::Ui,
+    items: [&str; 2],
+    active: usize,
+    salt: &str,
+) -> Option<usize> {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BTN), Sense::hover());
+    let seg_w = width / 2.0;
+    let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
+    let target_x = active as f32 * seg_w;
+    let spring_id = ui.scope_id().with(salt).with("text_seg_pill");
+    let (pos_x, vel_x, settled) = ui.ctx().data_mut(|data| {
+        let spring = data.get_temp_mut_or_insert_with(spring_id, || Spring::new(target_x));
+        spring.target = target_x;
+        spring.step(dt, 280.0, 22.0);
+        (spring.pos, spring.vel, spring.settled(0.01, 0.05))
+    });
+    if !settled {
+        ui.ctx().request_repaint();
+    }
+    let painter = ui.painter().clone();
+    glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);
+    let base_w = seg_w - 4.0;
+    let stretch = (vel_x.abs() * 0.04).clamp(0.0, (seg_w * 0.22).max(0.0));
+    let pill_w = (base_w + stretch).min(width - 4.0);
+    let center_x = (rect.left() + 2.0 + pos_x + base_w * 0.5).clamp(
+        rect.left() + 2.0 + pill_w * 0.5,
+        rect.right() - 2.0 - pill_w * 0.5,
+    );
+    let pill = Rect::from_center_size(
+        egui::pos2(center_x, rect.center().y),
+        Vec2::new(pill_w, BTN - 4.0),
+    );
+    glass_rect(&painter, pill, 8, Color32::from_white_alpha(24), 45);
+    let mut clicked = None;
+    for (index, label) in items.iter().enumerate() {
+        let center = egui::pos2(rect.left() + seg_w * (index as f32 + 0.5), rect.center().y);
+        let active_t = ui.ctx().animate_bool_with_time(
+            ui.scope_id().with(salt).with(("text_seg_color", index)),
+            active == index,
+            0.18,
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(12.0),
+            lerp_color(Color32::from_gray(160), C_TEXT, active_t),
+        );
+        let seg = Rect::from_min_size(
+            egui::pos2(rect.left() + seg_w * index as f32, rect.top()),
+            Vec2::new(seg_w, BTN),
+        );
+        if ui
+            .interact(seg, ui.scope_id().with(salt).with(("text_seg_hit", index)), Sense::click())
+            .clicked()
+        {
+            clicked = Some(index);
+        }
+    }
+    clicked
 }
 
 pub fn mini_segmented(
@@ -409,7 +474,7 @@ pub fn mini_segmented(
         egui::pos2(center_x, rect.center().y),
         Vec2::new(pill_w, BTN - 4.0),
     );
-    glass_rect(&painter, pill, 6, Color32::from_white_alpha(24), 45);
+    glass_rect(&painter, pill, 8, Color32::from_white_alpha(24), 45);
     let mut clicked = None;
     for (index, (label, hover, icon)) in items.iter().enumerate() {
         let seg_center = egui::pos2(rect.left() + seg_w * (index as f32 + 0.5), rect.center().y);
@@ -419,12 +484,12 @@ pub fn mini_segmented(
             egui::pos2(seg_center.x - content_w * 0.5 + 8.0, seg_center.y),
             Vec2::new(16.0, 16.0),
         );
-        let is_active = active == index;
-        let color = if is_active {
-            C_TEXT
-        } else {
-            Color32::from_gray(160)
-        };
+        let active_t = ui.ctx().animate_bool_with_time(
+            ui.scope_id().with(salt).with(("mini_color", index)),
+            active == index,
+            0.18,
+        );
+        let color = lerp_color(Color32::from_gray(160), C_TEXT, active_t);
         draw_icon(&painter, icon_rect, *icon, color);
         painter.text(
             egui::pos2(icon_rect.right() + 4.0, seg_center.y),

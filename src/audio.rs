@@ -4,6 +4,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 pub enum AudioCmd {
     Start {
@@ -14,6 +15,9 @@ pub enum AudioCmd {
         config: Box<AppConfig>,
         events: tokio::sync::mpsc::Sender<WorkerEvent>,
     },
+    StopTake {
+        ack: mpsc::Sender<(Vec<i16>, u32)>,
+    },
     Cancel,
 }
 
@@ -21,6 +25,9 @@ pub struct Recorder {
     tx: mpsc::Sender<AudioCmd>,
     level: Arc<AtomicU32>,
     start_ack: Option<mpsc::Receiver<Result<(), String>>>,
+    last_wav: Arc<Mutex<Option<Vec<u8>>>>,
+    samples: Arc<Mutex<Vec<i16>>>,
+    sample_rate: Arc<AtomicU32>,
 }
 
 impl Recorder {
@@ -28,11 +35,20 @@ impl Recorder {
         let level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let (tx, rx) = mpsc::channel();
         let thread_level = Arc::clone(&level);
-        std::thread::spawn(move || run_loop(rx, handle, thread_level));
+        let last_wav: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let thread_last_wav = Arc::clone(&last_wav);
+        let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 300)));
+        let thread_samples = Arc::clone(&samples);
+        let sample_rate = Arc::new(AtomicU32::new(16_000));
+        let thread_rate = Arc::clone(&sample_rate);
+        std::thread::spawn(move || run_loop(rx, handle, thread_level, thread_last_wav, thread_samples, thread_rate));
         Self {
             tx,
             level,
             start_ack: None,
+            last_wav,
+            samples,
+            sample_rate,
         }
     }
 
@@ -82,24 +98,72 @@ impl Recorder {
         let _ = self.tx.send(AudioCmd::Cancel);
     }
 
+    pub fn snapshot(&self) -> Option<(Vec<i16>, u32)> {
+        let locked = self.samples.lock().ok()?;
+        if locked.is_empty() {
+            return None;
+        }
+        Some((locked.clone(), self.sample_rate.load(Ordering::Relaxed)))
+    }
+
+    pub fn stop_take(&mut self) -> Result<(Vec<i16>, u32), String> {
+        self.start_ack = None;
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.tx.send(AudioCmd::StopTake { ack: ack_tx }).map_err(|_| "Аудиопоток недоступен".to_string())?;
+        ack_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Аудиопоток недоступен".to_string())
+    }
+
+    pub fn take_last_wav(&self) -> Option<Vec<u8>> {
+        take_last_wav(&self.last_wav)
+    }
+
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 }
 
-fn run_loop(rx: mpsc::Receiver<AudioCmd>, handle: tokio::runtime::Handle, level: Arc<AtomicU32>) {
-    let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 300)));
+fn store_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>, wav: Vec<u8>) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some(wav),
+        Err(poisoned) => *poisoned.into_inner() = Some(wav),
+    }
+}
+
+fn clear_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+fn take_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>) -> Option<Vec<u8>> {
+    match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+fn run_loop(
+    rx: mpsc::Receiver<AudioCmd>,
+    handle: tokio::runtime::Handle,
+    level: Arc<AtomicU32>,
+    last_wav: Arc<Mutex<Option<Vec<u8>>>>,
+    samples: Arc<Mutex<Vec<i16>>>,
+    sample_rate: Arc<AtomicU32>,
+) {
     let mut stream: Option<Stream> = None;
-    let mut sample_rate: u32 = 16_000;
     while let Ok(command) = rx.recv() {
         match command {
             AudioCmd::Start { ack, device } => {
+                clear_last_wav(&last_wav);
                 if stream.is_some() {
                     let _ = ack.send(Ok(()));
                     continue;
                 }
-                match start_stream(&samples, &level, &mut sample_rate, &device) {
+                let mut rate = sample_rate.load(Ordering::Relaxed);
+                match start_stream(&samples, &level, &mut rate, &device) {
                     Ok(opened) => {
+                        sample_rate.store(rate, Ordering::Relaxed);
                         stream = Some(opened);
                         let _ = ack.send(Ok(()));
                     }
@@ -119,8 +183,9 @@ fn run_loop(rx: mpsc::Receiver<AudioCmd>, handle: tokio::runtime::Handle, level:
                     Err(_) => Vec::new(),
                 };
                 let config = *config;
-                match build_wav_blocking(&raw, sample_rate) {
+                match build_wav_blocking(&raw, sample_rate.load(Ordering::Relaxed)) {
                     Ok(wav) => {
+                        store_last_wav(&last_wav, wav.clone());
                         handle.spawn(async move {
                             crate::api::run(config, wav, events).await;
                         });
@@ -132,7 +197,19 @@ fn run_loop(rx: mpsc::Receiver<AudioCmd>, handle: tokio::runtime::Handle, level:
                     }
                 }
             }
+            AudioCmd::StopTake { ack } => {
+                if let Some(active) = stream.take() {
+                    drop(active);
+                }
+                level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                let raw = match samples.lock() {
+                    Ok(mut locked) => std::mem::take(&mut *locked),
+                    Err(_) => Vec::new(),
+                };
+                let _ = ack.send((raw, sample_rate.load(Ordering::Relaxed)));
+            }
             AudioCmd::Cancel => {
+                clear_last_wav(&last_wav);
                 if let Some(active) = stream.take() {
                     drop(active);
                 }

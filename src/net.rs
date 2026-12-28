@@ -16,7 +16,10 @@ impl CastApp {
         if self.config.proxy_mode != ProxyMode::Builtin {
             return;
         }
-        let connected = crate::net::global_tunnel().connected_port().is_some();
+        let connected = crate::net::global_tunnel().tunnel_ready();
+        if crate::net::global_tunnel().last_error().is_some() {
+            self.exit_ip.clear();
+        }
         if connected && !self.tunnel_was_connected && self.config.ssh.show_exit_ip {
             self.spawn_exit_ip_check();
         }

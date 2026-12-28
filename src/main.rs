@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod api;
+mod asr;
 mod audio;
 mod config;
 mod hotkey;
 mod net;
+mod paste;
 mod tray;
 mod ui;
 mod updater;

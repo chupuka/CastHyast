@@ -1,3 +1,4 @@
+use super::anim::reveal;
 use super::*;
 
 impl CastApp {
@@ -45,7 +46,8 @@ impl CastApp {
                 "llm_model",
                 LABEL_W,
             );
-            if is_groq_base_url(&self.config.llm_base_url) {
+            let groq = is_groq_base_url(&self.config.llm_base_url);
+            reveal(ui, "llm_groq_chips", groq, 68.0, |ui| {
                 ui.add_space(8.0);
                 let models = [
                     "openai/gpt-oss-120b",
@@ -74,7 +76,7 @@ impl CastApp {
                         }
                     });
                 }
-            }
+            });
         });
     }
 }

@@ -49,6 +49,14 @@ pub(crate) fn classify(text: &str) -> (String, ErrKind) {
             ErrKind::Terminal,
         );
     }
+    if lowered.contains("authentication failed")
+        || (lowered.contains("publickey") && lowered.contains("denied"))
+    {
+        return (
+            "Ключ отклонён сервером — добавьте его в authorized_keys".to_string(),
+            ErrKind::Terminal,
+        );
+    }
     if lowered.contains("permission denied") {
         return (
             "Доступ запрещён: проверьте ключ и пользователя".to_string(),
@@ -82,12 +90,36 @@ pub(crate) fn classify(text: &str) -> (String, ErrKind) {
     ("SSH-туннель завершён".to_string(), ErrKind::Retryable)
 }
 
+pub(crate) const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+
+pub(crate) fn reason_label(text: &str) -> String {
+    let lowered = text.to_ascii_lowercase();
+    if lowered.contains("timed out") || lowered.contains("timeout") || lowered.contains("banner exchange") {
+        return "таймаут".to_string();
+    }
+    if lowered.contains("connection refused") {
+        return "отказ в соединении".to_string();
+    }
+    if lowered.contains("permission denied")
+        || lowered.contains("publickey")
+        || lowered.contains("authentication failed")
+        || lowered.contains("ключ")
+    {
+        return "ошибка ключа".to_string();
+    }
+    if lowered.contains("could not resolve") || lowered.contains("name or service not known") {
+        return "не удаётся найти сервер".to_string();
+    }
+    if lowered.contains("connection closed") {
+        return "соединение закрыто".to_string();
+    }
+    String::new()
+}
+
 pub(crate) fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(match attempt {
         0 | 1 => 2,
-        2 => 5,
-        3 => 15,
-        _ => 30,
+        _ => 3,
     })
 }
 
@@ -307,9 +339,10 @@ mod tests {
     #[test]
     fn backoff_sequence_and_free_port() {
         assert_eq!(backoff(1), Duration::from_secs(2));
-        assert_eq!(backoff(2), Duration::from_secs(5));
-        assert_eq!(backoff(3), Duration::from_secs(15));
-        assert_eq!(backoff(9), Duration::from_secs(30));
+        assert_eq!(backoff(2), Duration::from_secs(3));
+        assert_eq!(backoff(3), Duration::from_secs(3));
+        assert_eq!(backoff(9), Duration::from_secs(3));
+        assert_eq!(MAX_RECONNECT_ATTEMPTS, 3);
         let port = pick_free_port().expect("free port");
         assert_ne!(port, 0);
     }

@@ -8,7 +8,7 @@ use crate::ui::theme::{theme_for_id, LiquidBackground, CARD_MARGIN};
 use crate::ui::Status;
 use crate::updater::UpdateEvent;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 pub struct CastApp {
@@ -23,6 +23,7 @@ pub struct CastApp {
     pub(crate) done_at: Option<Instant>,
     pub(crate) notice: String,
     pub(crate) events: Option<tokio::sync::mpsc::Receiver<api::WorkerEvent>>,
+    pub(crate) last_audio_wav: Option<Vec<u8>>,
     pub(crate) positioned: bool,
     pub(crate) window_size: Vec2,
     pub(crate) tray: Option<crate::tray::Tray>,
@@ -100,6 +101,11 @@ pub struct CastApp {
     pub(crate) ssh_port_text: String,
     pub(crate) local_port_text: String,
     pub(crate) card_impulse: Spring,
+    pub(crate) asr_manager: Arc<crate::asr::ModelManager>,
+    pub(crate) stream_handle: Option<crate::asr::StreamHandle>,
+    pub(crate) stream_text: String,
+    pub(crate) local_busy_since: Option<Instant>,
+    pub(crate) measured_card_height: f32,
 }
 
 impl CastApp {
@@ -133,18 +139,25 @@ impl CastApp {
         let ssh_port_text = config.ssh.ssh_port.to_string();
         let local_port_text = config.ssh.local_port.to_string();
         let initial_theme = theme_for_id(&config.theme);
+        let asr_handle = runtime.handle().clone();
         let mut app = Self {
             config,
             watcher,
             hotkey_error,
             recorder: Recorder::new(runtime.handle().clone()),
             runtime,
+            asr_manager: Arc::new(crate::asr::ModelManager::new(asr_handle)),
+            stream_handle: None,
+            stream_text: String::new(),
+            local_busy_since: None,
+            measured_card_height: 280.0,
             status: Status::Idle,
             show_settings: false,
             started_at: None,
             done_at: None,
             notice: String::new(),
             events: None,
+            last_audio_wav: None,
             positioned: false,
             window_size: Vec2::new(345.0 + CARD_MARGIN * 2.0, 81.0 + CARD_MARGIN * 2.0),
             tray,
@@ -227,6 +240,9 @@ impl CastApp {
             local_port_text,
             card_impulse: Spring::new(0.0),
         };
+        if app.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
+            app.asr_manager.spawn_preload();
+        }
         if app.config.proxy_mode == ProxyMode::Builtin && app.config.ssh.auto_connect {
             let _ = crate::net::global_tunnel().start(&app.config.ssh);
         }
@@ -452,11 +468,4 @@ impl CastApp {
         ))
     }
 
-    pub(crate) fn effective_proxy_active(&self) -> bool {
-        match self.config.proxy_mode {
-            ProxyMode::Off => false,
-            ProxyMode::External => !self.config.proxy.trim().is_empty(),
-            ProxyMode::Builtin => crate::net::global_tunnel().connected_port().is_some(),
-        }
-    }
 }

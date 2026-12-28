@@ -2,8 +2,6 @@ use crate::api;
 use crate::config::RecordMode;
 use crate::ui::motion::{CARD_IMPULSE_PRESS, CARD_IMPULSE_RELEASE};
 use crate::ui::{CastApp, Status};
-#[cfg(not(windows))]
-use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::time::{Duration, Instant};
@@ -68,237 +66,51 @@ impl Watcher {
     }
 }
 
-pub fn copy(text: &str) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("Буфер обмена недоступен: {e}"))?;
-    clipboard
-        .set_text(text.to_string())
-        .map_err(|e| format!("Не удалось скопировать текст: {e}"))
-}
-
-#[cfg(windows)]
-static TARGET_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(windows)]
-#[allow(dead_code)]
-mod win32_paste {
-    use std::ffi::c_void;
-
-    pub type Handle = *mut c_void;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct KeybdInput {
-        pub w_vk: u16,
-        pub w_scan: u16,
-        pub dw_flags: u32,
-        pub time: u32,
-        pub dw_extra_info: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct MouseInput {
-        pub dx: i32,
-        pub dy: i32,
-        pub mouse_data: u32,
-        pub dw_flags: u32,
-        pub time: u32,
-        pub dw_extra_info: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub union InputData {
-        pub ki: KeybdInput,
-        pub mi: MouseInput,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Input {
-        pub r#type: u32,
-        pub data: InputData,
-    }
-
-    #[repr(C)]
-    pub struct GuiThreadInfo {
-        pub cb_size: u32,
-        pub flags: u32,
-        pub hwnd_active: Handle,
-        pub hwnd_focus: Handle,
-        pub hwnd_capture: Handle,
-        pub hwnd_menu_owner: Handle,
-        pub hwnd_move_size: Handle,
-        pub hwnd_caret: Handle,
-        pub rc_caret: [i32; 4],
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        pub fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
-        pub fn GetForegroundWindow() -> Handle;
-        pub fn SetForegroundWindow(window: Handle) -> i32;
-        pub fn GetWindowThreadProcessId(window: Handle, process_id: *mut u32) -> u32;
-        pub fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
-        pub fn GetAsyncKeyState(v_key: i32) -> i16;
-    }
-}
-
-#[cfg(windows)]
-fn key_input(vk: u16, flags: u32) -> win32_paste::Input {
-    win32_paste::Input {
-        r#type: 1,
-        data: win32_paste::InputData {
-            ki: win32_paste::KeybdInput {
-                w_vk: vk,
-                w_scan: 0,
-                dw_flags: flags,
-                time: 0,
-                dw_extra_info: 0,
-            },
-        },
-    }
-}
-
-#[cfg(windows)]
-fn send_inputs(inputs: &[win32_paste::Input]) -> bool {
-    if inputs.is_empty() {
-        return true;
-    }
-    let sent = unsafe {
-        win32_paste::SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<win32_paste::Input>() as i32,
-        )
-    };
-    sent == inputs.len() as u32
-}
-
-#[cfg(windows)]
-fn target_in_menu_mode() -> bool {
-    unsafe {
-        let hwnd = win32_paste::GetForegroundWindow();
-        if hwnd.is_null() {
-            return false;
-        }
-        let thread_id = win32_paste::GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
-        if thread_id == 0 {
-            return false;
-        }
-        let mut info = std::mem::zeroed::<win32_paste::GuiThreadInfo>();
-        info.cb_size = std::mem::size_of::<win32_paste::GuiThreadInfo>() as u32;
-        if win32_paste::GetGUIThreadInfo(thread_id, &mut info) == 0 {
-            return false;
-        }
-        info.flags & 4 != 0
-    }
-}
-
-#[cfg(windows)]
-fn remember_target_window() {
-    use std::sync::atomic::Ordering;
-    unsafe {
-        let foreground = win32_paste::GetForegroundWindow() as usize;
-        let widget = crate::MAIN_WINDOW_HWND.load(Ordering::SeqCst);
-        if foreground != 0 && foreground != widget {
-            TARGET_HWND.store(foreground, Ordering::SeqCst);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn remember_target_window() {}
-
-#[cfg(windows)]
-pub fn paste_only() -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-
-    let widget_hwnd = crate::MAIN_WINDOW_HWND.load(Ordering::SeqCst);
-    let target_hwnd = TARGET_HWND.load(Ordering::SeqCst);
-    if target_hwnd == 0 {
-        return Err("Целевое окно не найдено — текст в буфере обмена".to_string());
-    }
-    unsafe {
-        if win32_paste::GetForegroundWindow() as usize == widget_hwnd {
-            win32_paste::SetForegroundWindow(target_hwnd as win32_paste::Handle);
-        }
-    }
-
-    for _ in 0..30 {
-        let alt_down = unsafe { win32_paste::GetAsyncKeyState(0x12) } as u16 & 0x8000 != 0;
-        if !alt_down {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    if target_in_menu_mode() {
-        let escape = [key_input(0x1B, 0x0000), key_input(0x1B, 0x0002)];
-        send_inputs(&escape);
-        std::thread::sleep(Duration::from_millis(30));
-    }
-
-    let target_focused = target_hwnd != 0
-        && unsafe { win32_paste::GetForegroundWindow() as usize } == target_hwnd;
-    if !target_focused {
-        return Err("Целевое окно потеряло фокус — текст скопирован в буфер".to_string());
-    }
-
-    let paste = [
-        key_input(0x11, 0x0000),
-        key_input(0x56, 0x0000),
-        key_input(0x56, 0x0002),
-        key_input(0x11, 0x0002),
-    ];
-    if send_inputs(&paste) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Вставка не удалась: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
-#[cfg(not(windows))]
-pub fn paste_only() -> Result<(), String> {
-    std::thread::sleep(Duration::from_millis(70));
-    let mut enigo =
-        Enigo::new(&Settings::default()).map_err(|e| format!("Вставка недоступна: {e}"))?;
-    enigo
-        .key(Key::Control, Direction::Press)
-        .map_err(|e| format!("Вставка не удалась: {e}"))?;
-    let result = enigo.key(Key::V, Direction::Click);
-    enigo
-        .key(Key::Control, Direction::Release)
-        .map_err(|e| format!("Вставка не удалась: {e}"))?;
-    result.map_err(|e| format!("Вставка не удалась: {e}"))
-}
-
-pub fn get_trimmed() -> Option<String> {
-    let text = arboard::Clipboard::new()
-        .and_then(|mut c| c.get_text())
-        .ok()?;
-    let cleaned: String = text
-        .chars()
-        .filter(|ch| *ch != '\n' && *ch != '\r')
-        .collect();
-    let trimmed = cleaned.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
+pub use crate::paste::{capture_target_window, copy, get_trimmed, paste_only};
 
 impl CastApp {
     pub(crate) fn start_recording(&mut self) {
         if matches!(self.status, Status::Recording | Status::Busy(_)) {
             return;
         }
-        remember_target_window();
+        self.last_audio_wav = None;
+        self.stream_text.clear();
+        self.local_busy_since = None;
+        capture_target_window();
+        if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
+            if !crate::asr::model_present() {
+                self.status = Status::Error(
+                    "Модель TinyASR не установлена — скачайте её во вкладке Whisper".to_string(),
+                );
+                return;
+            }
+            match self.recorder.start(&self.config.mic_device) {
+                Ok(()) => {
+                    let (sender, receiver) = tokio::sync::mpsc::channel(32);
+                    self.events = Some(receiver);
+                    self.stream_handle =
+                        Some(crate::asr::spawn_stream(
+                            std::sync::Arc::clone(&self.asr_manager),
+                            self.config.tinyasr_mode,
+                            sender,
+                        ));
+                    self.status = Status::Recording;
+                    self.started_at = Some(Instant::now());
+                    self.done_at = None;
+                    self.notice.clear();
+                    self.wave_vel = [0.0; 36];
+                    self.wave_peaks = [0.0; 36];
+                    self.shock_started_at = Some(Instant::now());
+                    self.wave_shock_at = Some(Instant::now());
+                    self.shimmer_started_at = None;
+                    self.card_impulse.impulse(CARD_IMPULSE_PRESS);
+                }
+                Err(error) => {
+                    self.status = Status::Error(error);
+                }
+            }
+            return;
+        }
         match self.recorder.start(&self.config.mic_device) {
             Ok(()) => {
                 self.status = Status::Recording;
@@ -322,6 +134,30 @@ impl CastApp {
         if !matches!(self.status, Status::Recording) {
             return;
         }
+        if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
+            self.started_at = None;
+            self.wave_shock_at = Some(Instant::now());
+            self.status = Status::Busy("Распознаю...".to_string());
+            self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
+            let taken = self.recorder.stop_take();
+            let handle = self.stream_handle.take();
+            match (taken, handle) {
+                (Ok((samples, rate)), Some(handle)) => {
+                    let full = crate::asr::to_16k(&samples, rate);
+                    let tail_start = handle.sent_count();
+                    let tail = if full.len() > tail_start { full[tail_start..].to_vec() } else { Vec::new() };
+                    self.local_busy_since = Some(Instant::now());
+                    handle.finish(tail);
+                }
+                _ => {
+                    self.events = None;
+                    self.stream_text.clear();
+                    self.local_busy_since = None;
+                    self.status = Status::Error("Аудиопоток недоступен".to_string());
+                }
+            }
+            return;
+        }
         self.started_at = None;
         self.wave_shock_at = Some(Instant::now());
         self.status = Status::Busy("Распознаю...".to_string());
@@ -335,9 +171,35 @@ impl CastApp {
     }
 
     pub(crate) fn cancel_recording(&mut self) {
+        if let Some(handle) = self.stream_handle.take() {
+            handle.cancel();
+        }
+        self.stream_text.clear();
+        self.events = None;
+        self.local_busy_since = None;
         self.recorder.discard();
         self.started_at = None;
         self.status = Status::Idle;
+    }
+
+    pub(crate) fn poll_local_stream(&mut self) {
+        if !matches!(self.status, Status::Recording)
+            || self.config.tinyasr_mode != crate::config::TinyAsrMode::Stream
+            || self.stream_handle.is_none()
+        {
+            return;
+        }
+        let due = self.stream_handle.as_ref().map(|handle| handle.due()).unwrap_or(false);
+        if !due {
+            return;
+        }
+        let Some((samples, rate)) = self.recorder.snapshot() else {
+            return;
+        };
+        let full = crate::asr::to_16k(&samples, rate);
+        if let Some(handle) = self.stream_handle.as_mut() {
+            handle.offer(&full);
+        }
     }
 
     pub(crate) fn poll_hotkey(&mut self) {
@@ -361,29 +223,91 @@ impl CastApp {
         }
     }
 
+    pub(crate) fn sync_last_audio(&mut self) {
+        if let Some(wav) = self.recorder.take_last_wav() {
+            self.last_audio_wav = Some(wav);
+        }
+    }
+
+    pub(crate) fn retry_last_audio(&mut self) {
+        if matches!(self.status, Status::Recording | Status::Busy(_)) {
+            return;
+        }
+        let Some(wav) = self.last_audio_wav.clone() else {
+            return;
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        self.events = Some(receiver);
+        self.status = Status::Busy("Распознаю...".to_string());
+        self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
+        let config = self.config.clone();
+        self.runtime.spawn(async move {
+            crate::api::run(config, wav, sender).await;
+        });
+    }
+
     pub(crate) fn poll_events(&mut self) {
+        if let Some(started) = self.local_busy_since {
+            let limit = Duration::from_secs(crate::asr::tinyasr::FINAL_TIMEOUT_SECS + 5);
+            if started.elapsed() >= limit {
+                self.local_busy_since = None;
+                self.stream_handle = None;
+                self.events = None;
+                self.stream_text.clear();
+                self.status = Status::Error(
+                    "Этап «Ожидание результата TinyASR»: превышен общий таймаут (50 с)".to_string(),
+                );
+                return;
+            }
+        }
         let Some(mut receiver) = self.events.take() else {
             return;
         };
+        self.sync_last_audio();
         let mut active = true;
-        while let Ok(event) = receiver.try_recv() {
+        loop {
+            let event = match receiver.try_recv() {
+                Ok(event) => event,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.local_busy_since = None;
+                    self.stream_text.clear();
+                    if matches!(self.status, Status::Recording | Status::Busy(_)) {
+                        self.recorder.discard();
+                        self.stream_handle = None;
+                        self.started_at = None;
+                        self.status = Status::Error(
+                            "Поток распознавания завершился неожиданно — попробуйте ещё раз".to_string(),
+                        );
+                    }
+                    active = false;
+                    break;
+                }
+            };
             match event {
                 api::WorkerEvent::Stage(stage) => {
                     self.status = Status::Busy(stage);
                 }
+                api::WorkerEvent::Partial(text) => {
+                    self.stream_text = text;
+                }
                 api::WorkerEvent::Done(text) => {
+                    self.local_busy_since = None;
+                    self.stream_text.clear();
                     self.last_recognized_text = text.clone();
                     active = false;
                     match crate::hotkey::copy(&text) {
                         Ok(()) => {
+                            self.last_audio_wav = None;
                             self.status = Status::Done;
                             self.done_at = Some(Instant::now());
                             self.shimmer_started_at = Some(Instant::now());
                             self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
                             let auto_insert = self.config.auto_insert && !self.show_settings;
                             if auto_insert {
-                                std::thread::spawn(|| {
-                                    let _ = crate::hotkey::paste_only();
+                                let paste_text = text.clone();
+                                std::thread::spawn(move || {
+                                    let _ = crate::hotkey::paste_only(&paste_text);
                                 });
                             }
                             self.notice = "Скопировано в буфер обмена".to_string();
@@ -397,6 +321,9 @@ impl CastApp {
                     break;
                 }
                 api::WorkerEvent::Failed(error) => {
+                    self.local_busy_since = None;
+                    self.stream_text.clear();
+                    self.sync_last_audio();
                     self.status = Status::Error(error);
                     active = false;
                     break;
