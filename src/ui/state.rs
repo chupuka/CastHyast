@@ -2,9 +2,8 @@ use crate::api;
 use crate::audio::{list_input_devices, Recorder};
 use crate::config::{AppConfig, ProxyMode};
 use crate::ui::backgrounds::Backgrounds;
-use crate::ui::classic::ClassicBackground;
 use crate::ui::spring::Spring;
-use crate::ui::theme::{theme_for_id, LiquidBackground, CARD_MARGIN};
+use crate::ui::theme::{theme_for_id, CARD_MARGIN};
 use crate::ui::Status;
 use crate::updater::UpdateEvent;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -32,9 +31,7 @@ pub struct CastApp {
     pub(crate) hidden: bool,
     pub(crate) exit_requested: bool,
     pub(crate) instance_rx: Option<mpsc::Receiver<()>>,
-    pub(crate) liquid: LiquidBackground,
     pub(crate) backgrounds: Backgrounds,
-    pub(crate) classic_bg: ClassicBackground,
     pub(crate) anim_primary: Color32,
     pub(crate) anim_secondary: Color32,
     pub(crate) anim_eq: Color32,
@@ -50,9 +47,6 @@ pub struct CastApp {
     pub(crate) current_level: f32,
     pub(crate) frame_dt: f32,
     pub(crate) last_frame: Option<Instant>,
-    pub(crate) bg_phase: f32,
-    pub(crate) blob_colors: [Color32; 3],
-    pub(crate) blob_strength: [f32; 3],
     pub(crate) last_polled_pos: Option<Pos2>,
     pub(crate) expected_pos: Option<Pos2>,
     pub(crate) pending_pos: Option<Pos2>,
@@ -106,6 +100,8 @@ pub struct CastApp {
     pub(crate) stream_text: String,
     pub(crate) local_busy_since: Option<Instant>,
     pub(crate) measured_card_height: f32,
+    pub(crate) pause_tracker: crate::asr::pause::PauseTracker,
+    pub(crate) voice_dust: crate::ui::voice_dust::VoiceDust,
 }
 
 impl CastApp {
@@ -122,7 +118,10 @@ impl CastApp {
         visuals.selection.bg_fill = Color32::from_white_alpha(45);
         visuals.selection.stroke = Stroke::new(1.0, Color32::from_white_alpha(80));
         creation.egui_ctx.set_visuals(visuals);
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        if !matches!(config.theme.as_str(), "horizon" | "arc" | "glow") {
+            config.theme = "horizon".to_string();
+        }
         let (watcher, hotkey_error) = match crate::hotkey::Watcher::new(&config.hotkey) {
             Ok(watcher) => (Some(watcher), String::new()),
             Err(error) => (None, error),
@@ -151,6 +150,8 @@ impl CastApp {
             stream_text: String::new(),
             local_busy_since: None,
             measured_card_height: 280.0,
+            pause_tracker: crate::asr::pause::PauseTracker::default(),
+            voice_dust: crate::ui::voice_dust::VoiceDust::default(),
             status: Status::Idle,
             show_settings: false,
             started_at: None,
@@ -166,9 +167,7 @@ impl CastApp {
             hidden: false,
             exit_requested: false,
             instance_rx: crate::take_show_receiver(),
-            liquid: LiquidBackground::new(&creation.egui_ctx),
-            backgrounds: Backgrounds::new(&creation.egui_ctx),
-            classic_bg: ClassicBackground::new(&creation.egui_ctx),
+            backgrounds: Backgrounds::new(&creation.egui_ctx, creation.gl.clone()),
             anim_primary: initial_theme.primary,
             anim_secondary: initial_theme.secondary,
             anim_eq: initial_theme.eq,
@@ -184,13 +183,6 @@ impl CastApp {
             current_level: 0.0,
             frame_dt: 0.016,
             last_frame: None,
-            bg_phase: 0.0,
-            blob_colors: [
-                Color32::from_rgb(59, 47, 99),
-                Color32::from_rgb(30, 78, 95),
-                Color32::from_rgb(74, 37, 69),
-            ],
-            blob_strength: [0.55, 0.5, 0.42],
             last_polled_pos: None,
             expected_pos: None,
             pending_pos: None,

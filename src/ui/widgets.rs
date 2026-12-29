@@ -282,7 +282,7 @@ pub fn glass_toggle(ui: &mut egui::Ui, value: &mut bool, salt: &str) -> bool {
     glass_rect(
         &painter,
         rect,
-        9,
+        8,
         lerp_color(
             Color32::from_white_alpha(14),
             Color32::from_white_alpha(64),
@@ -377,13 +377,14 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
 
 pub fn text_segmented(
     ui: &mut egui::Ui,
-    items: [&str; 2],
+    items: &[&str],
     active: usize,
     salt: &str,
 ) -> Option<usize> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BTN), Sense::hover());
-    let seg_w = width / 2.0;
+    let count = items.len().max(1) as f32;
+    let seg_w = width / count;
     let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
     let target_x = active as f32 * seg_w;
     let spring_id = ui.scope_id().with(salt).with("text_seg_pill");

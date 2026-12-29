@@ -1,5 +1,4 @@
 use egui::{Color32, Pos2, Rect, TextureHandle, Vec2};
-use std::time::{Duration, Instant};
 
 pub const C_TEXT: Color32 = Color32::from_rgb(240, 240, 245);
 pub const C_MUTE: Color32 = Color32::from_gray(165);
@@ -25,21 +24,7 @@ pub struct ThemeDef {
     pub eq: Color32,
 }
 
-pub const THEMES: [ThemeDef; 4] = [
-    ThemeDef {
-        id: "classic",
-        name: "Классика",
-        primary: Color32::from_rgb(59, 47, 99),
-        secondary: Color32::from_rgb(30, 78, 95),
-        eq: Color32::from_rgb(165, 185, 235),
-    },
-    ThemeDef {
-        id: "liquid",
-        name: "Жидкость",
-        primary: Color32::from_rgb(124, 158, 255),
-        secondary: Color32::from_rgb(79, 70, 229),
-        eq: Color32::from_rgb(165, 180, 252),
-    },
+pub const THEMES: [ThemeDef; 3] = [
     ThemeDef {
         id: "horizon",
         name: "Матрица",
@@ -48,13 +33,31 @@ pub const THEMES: [ThemeDef; 4] = [
         eq: Color32::from_rgb(232, 238, 248),
     },
     ThemeDef {
-        id: "nebula",
-        name: "Туманность",
-        primary: Color32::from_rgb(79, 70, 229),
-        secondary: Color32::from_rgb(14, 165, 233),
-        eq: Color32::from_rgb(244, 114, 182),
+        id: "arc",
+        name: "Дуга",
+        primary: Color32::from_rgb(224, 38, 82),
+        secondary: Color32::from_rgb(96, 18, 44),
+        eq: Color32::from_rgb(255, 148, 166),
+    },
+    ThemeDef {
+        id: "glow",
+        name: "Свечение",
+        primary: Color32::from_rgb(72, 163, 255),
+        secondary: Color32::from_rgb(29, 86, 216),
+        eq: Color32::from_rgb(223, 244, 255),
     },
 ];
+
+pub fn record_trio(primary: Color32, eq: Color32) -> (Color32, Color32, Color32) {
+    let bright = lerp_color(primary, eq, 0.22);
+    let deep = Color32::from_rgb(
+        (primary.r() as f32 * 0.72) as u8,
+        (primary.g() as f32 * 0.72) as u8,
+        (primary.b() as f32 * 0.72) as u8,
+    );
+    let glint = lerp_color(eq, Color32::WHITE, 0.55);
+    (bright, deep, glint)
+}
 
 pub fn theme_for_id(id: &str) -> ThemeDef {
     THEMES
@@ -73,172 +76,6 @@ pub fn animate_color(context: &egui::Context, id: egui::Id, target: Color32) -> 
         g.clamp(0.0, 255.0) as u8,
         b.clamp(0.0, 255.0) as u8,
     )
-}
-
-pub struct LiquidFrame {
-    pub level: f32,
-    pub recording: bool,
-    pub recognizing: bool,
-    pub flash: f32,
-    pub vel: Vec2,
-}
-
-pub struct LiquidBackground {
-    texture: TextureHandle,
-    noise: TextureHandle,
-    pixels: Vec<Color32>,
-    flow_time: f32,
-    last_draw: Option<Instant>,
-    last_set: Option<Instant>,
-    sent_primary: Color32,
-    sent_secondary: Color32,
-}
-
-impl LiquidBackground {
-    pub fn new(context: &egui::Context) -> Self {
-        let image = egui::ColorImage::filled([64, 48], Color32::BLACK);
-        let texture = context.load_texture("liquid", image, egui::TextureOptions::LINEAR);
-        Self {
-            texture,
-            noise: make_noise(context),
-            pixels: vec![Color32::BLACK; 64 * 48],
-            flow_time: 0.0,
-            last_draw: None,
-            last_set: None,
-            sent_primary: Color32::BLACK,
-            sent_secondary: Color32::BLACK,
-        }
-    }
-
-    pub fn noise_id(&self) -> egui::TextureId {
-        self.noise.id()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        primary: Color32,
-        secondary: Color32,
-        frame: LiquidFrame,
-    ) {
-        if rect.width() < 20.0 || rect.height() < 20.0 {
-            return;
-        }
-        let now = Instant::now();
-        let dt = self
-            .last_draw
-            .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
-            .unwrap_or(0.016);
-        self.last_draw = Some(now);
-        let level = frame.level.clamp(0.0, 1.0);
-        let speed = if frame.recording {
-            1.0 + level * 2.2
-        } else if frame.recognizing {
-            1.35
-        } else {
-            1.0
-        };
-        self.flow_time += dt * speed;
-        let anim_changed = primary != self.sent_primary || secondary != self.sent_secondary;
-        let interval_ready = self
-            .last_set
-            .map(|at| now.duration_since(at) >= Duration::from_millis(33))
-            .unwrap_or(true);
-        if frame.recording
-            || frame.recognizing
-            || frame.flash > 0.01
-            || anim_changed
-            || interval_ready
-        {
-            self.rebuild(primary, secondary, &frame);
-            let image = egui::ColorImage::new([64, 48], self.pixels.clone());
-            self.texture.set(image, egui::TextureOptions::LINEAR);
-            self.last_set = Some(now);
-            self.sent_primary = primary;
-            self.sent_secondary = secondary;
-        }
-        let painter = ui.painter().clone().with_clip_rect(rect);
-        let full_uv = Rect::from_min_size(Pos2::ZERO, Vec2::new(1.0, 1.0));
-        draw_rounded_image(
-            &painter,
-            self.texture.id(),
-            rect,
-            full_uv,
-            CARD_R as f32,
-            Color32::WHITE,
-        );
-        let noise_uv = Rect::from_min_size(
-            Pos2::ZERO,
-            Vec2::new(rect.width() / 128.0, rect.height() / 128.0),
-        );
-        draw_rounded_image(
-            &painter,
-            self.noise.id(),
-            rect,
-            noise_uv,
-            CARD_R as f32,
-            Color32::WHITE,
-        );
-    }
-
-    fn rebuild(&mut self, primary: Color32, secondary: Color32, frame: &LiquidFrame) {
-        let level = frame.level.clamp(0.0, 1.0);
-        let mut eff_primary = primary;
-        let mut eff_secondary = secondary;
-        if frame.recording {
-            let k = 0.30 + 0.35 * level;
-            eff_primary = lerp_color(primary, Color32::from_rgb(244, 63, 94), k);
-            eff_secondary = lerp_color(secondary, Color32::from_rgb(245, 158, 11), k);
-        }
-        let boost = if frame.recognizing { 1.3 } else { 1.0 };
-        let t = self.flow_time * 0.14;
-        let slosh_x = (frame.vel.x * 0.0012).clamp(-0.10, 0.10);
-        let slosh_y = (frame.vel.y * 0.0012).clamp(-0.10, 0.10);
-        let base = Color32::from_rgb(13, 14, 19);
-        for (index, pixel) in self.pixels.iter_mut().enumerate() {
-            let x = index % 64;
-            let y = index / 64;
-            let u = (x as f32 + 0.5) / 64.0;
-            let v = (y as f32 + 0.5) / 48.0;
-            let wx = u
-                + slosh_x
-                + 0.16 * (v * 9.42 + t * 1.9).sin()
-                + 0.10 * ((u + v) * 16.0 - t * 1.3).sin();
-            let wy = v
-                + slosh_y
-                + 0.16 * (u * 8.17 - t * 1.6).cos()
-                + 0.10 * ((u - v) * 12.0 + t * 1.1).sin();
-            let field1 = (wx * 12.57 + t * 2.3 + 1.7 * (wy * 9.42 - t * 1.4).sin()).sin();
-            let field2 = (wy * 10.68 - t * 1.9 + 1.7 * (wx * 8.17 + t * 1.2).cos()).sin();
-            let i1 = smooth01(0.5 + 0.5 * field1).powf(1.4);
-            let i2 = smooth01(0.5 + 0.5 * field2).powf(1.4);
-            let mut col = lerp_color(base, eff_primary, (i1 * 0.30 * boost).clamp(0.0, 1.0));
-            col = lerp_color(col, eff_secondary, (i2 * 0.24 * boost).clamp(0.0, 1.0));
-            if frame.flash > 0.001 {
-                col = lerp_color(
-                    col,
-                    Color32::from_rgb(16, 185, 129),
-                    (frame.flash * 0.4).clamp(0.0, 1.0),
-                );
-            }
-            let dx = u - 0.5;
-            let dy = v - 0.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let vignette = 1.0 - 0.45 * smooth01((dist - 0.42) / 0.65);
-            *pixel = Color32::from_rgb(
-                (col.r() as f32 * vignette).clamp(0.0, 255.0) as u8,
-                (col.g() as f32 * vignette).clamp(0.0, 255.0) as u8,
-                (col.b() as f32 * vignette).clamp(0.0, 255.0) as u8,
-            );
-        }
-    }
-}
-
-pub(crate) fn smooth01(value: f32) -> f32 {
-    let value = value.clamp(0.0, 1.0);
-    value * value * (3.0 - 2.0 * value)
 }
 
 pub fn draw_rounded_image(

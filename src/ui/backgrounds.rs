@@ -1,6 +1,6 @@
 use super::motion::WindowMotion;
-use super::nebula::{NebulaBackground, NebulaFrame};
-use super::theme::{draw_rounded_image, lerp_color, CARD_R};
+use crate::ui::gpu_bg::GpuShaderStage;
+use super::theme::{draw_rounded_image, lerp_color, make_noise, CARD_R};
 use super::*;
 use egui::{Color32, Pos2, Rect, TextureHandle, Vec2};
 use std::time::{Duration, Instant};
@@ -12,11 +12,14 @@ pub struct HorizonFrame {
     pub flash: f32,
     pub dt: f32,
     pub vel: Vec2,
+    pub dust_active: bool,
+    pub focus_x: f32,
 }
 
 pub struct Backgrounds {
     horizon: HorizonBackground,
-    nebula: NebulaBackground,
+    pub(crate) gpu: Option<GpuShaderStage>,
+    noise: TextureHandle,
     pub(crate) motion: WindowMotion,
 }
 
@@ -51,7 +54,9 @@ impl HorizonBackground {
         let t = self.flow_time;
         let level = frame.level.clamp(0.0, 1.0);
         let breath = 0.5 + 0.5 * (t * 1.4).sin();
-        let glow_strength = if frame.recording {
+        let glow_strength = if frame.dust_active {
+            0.20 + 0.38 * level
+        } else if frame.recording {
             0.24 + 0.30 * env + 0.12 * level
         } else if frame.busy {
             0.28
@@ -62,15 +67,21 @@ impl HorizonBackground {
         for (index, pixel) in self.pixels.iter_mut().enumerate() {
             let u = ((index % 64) as f32 + 0.5) / 64.0;
             let v = ((index / 64) as f32 + 0.5) / 48.0;
-            let center_w = (1.0 - (u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            let center_w = if frame.dust_active {
+                let d = u - frame.focus_x;
+                (-(d * d) / 0.042).exp() * 0.85 + 0.15
+            } else {
+                (1.0 - (u - 0.5).abs() * 2.0).clamp(0.0, 1.0)
+            };
             let shift_v = (v + slosh_y).clamp(0.0, 1.0);
+            let dim_v = if frame.dust_active { 6.0 } else { 8.0 };
             let base = Color32::from_rgb(
-                (12.0 + 8.0 * shift_v) as u8,
-                (13.0 + 9.0 * shift_v) as u8,
-                (16.0 + 11.0 * shift_v) as u8,
+                (10.0 + dim_v * shift_v) as u8,
+                (11.0 + dim_v * shift_v) as u8,
+                (14.0 + (dim_v + 3.0) * shift_v) as u8,
             );
-            let bottom_band = (-((1.04 - shift_v) / 0.30).powi(2)).exp();
-            let glow = (bottom_band * (0.62 + 0.38 * center_w) * glow_strength).clamp(0.0, 1.0);
+            let bottom_band = (-((1.02 - shift_v) / if frame.dust_active { 0.24 } else { 0.30 }).powi(2)).exp();
+            let glow = (bottom_band * center_w * glow_strength).clamp(0.0, 1.0);
             let mut col = lerp_color(base, secondary, (glow * 1.35).clamp(0.0, 1.0));
             col = lerp_color(col, primary, (glow * glow * 0.35).clamp(0.0, 1.0));
             if frame.flash > 0.001 {
@@ -80,18 +91,36 @@ impl HorizonBackground {
                     (frame.flash * 0.18).clamp(0.0, 1.0),
                 );
             }
+            let col = if frame.dust_active {
+                let text_shade = 1.0 - 0.22 * (-((shift_v - 0.10) / 0.24).powi(2)).exp();
+                Color32::from_rgb(
+                    (col.r() as f32 * text_shade) as u8,
+                    (col.g() as f32 * text_shade) as u8,
+                    (col.b() as f32 * text_shade) as u8,
+                )
+            } else {
+                col
+            };
             *pixel = col;
         }
     }
 }
 
 impl Backgrounds {
-    pub fn new(context: &egui::Context) -> Self {
+    pub fn new(
+        context: &egui::Context,
+        gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    ) -> Self {
         Self {
             horizon: HorizonBackground::new(context),
-            nebula: NebulaBackground::new(context),
+            gpu: gl.map(GpuShaderStage::new),
+            noise: make_noise(context),
             motion: WindowMotion::new(),
         }
+    }
+
+    pub fn noise_id(&self) -> egui::TextureId {
+        self.noise.id()
     }
 
     pub fn draw_horizon(
@@ -150,15 +179,6 @@ impl Backgrounds {
         draw_grain(&painter, rect, noise_id);
     }
 
-    pub fn draw_nebula(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: Rect,
-        frame: NebulaFrame,
-        noise_id: egui::TextureId,
-    ) {
-        self.nebula.draw(ui, rect, frame, noise_id);
-    }
 }
 
 impl CastApp {
@@ -195,7 +215,7 @@ impl CastApp {
         let (dt, flash) = self.sync_background_level();
         let primary = self.anim_primary;
         let secondary = self.anim_secondary;
-        let noise_id = self.liquid.noise_id();
+        let noise_id = self.backgrounds.noise_id();
         let level = self.current_level;
         let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
         let recording = matches!(self.status, Status::Recording);
@@ -212,45 +232,14 @@ impl CastApp {
                 flash,
                 dt,
                 vel,
+                dust_active: self.voice_dust_active(),
+                focus_x: self.voice_dust.focus_x(),
             },
             noise_id,
         );
     }
 
-    pub(crate) fn draw_nebula_background(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        self.sync_background_level();
-        let raw_level = if matches!(self.status, Status::Recording) {
-            self.recorder.level()
-        } else {
-            0.0
-        };
-        let flash = if matches!(self.status, Status::Done) {
-            self.done_at
-                .map(|at| {
-                    let progress = (at.elapsed().as_secs_f32() / 0.6).clamp(0.0, 1.0);
-                    (1.0 - progress) * (1.0 - progress)
-                })
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        let noise_id = self.liquid.noise_id();
-        let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
-        let recording = matches!(self.status, Status::Recording);
-        let busy = matches!(self.status, Status::Busy(_));
-        self.backgrounds.draw_nebula(
-            ui,
-            rect,
-            NebulaFrame {
-                level: raw_level,
-                recording,
-                busy,
-                flash,
-                vel,
-            },
-            noise_id,
-        );
-    }
+
 }
 
 pub(crate) fn draw_grain(painter: &egui::Painter, rect: Rect, noise_id: egui::TextureId) {

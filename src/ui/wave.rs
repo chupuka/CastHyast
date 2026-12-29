@@ -3,10 +3,6 @@ use egui::{Color32, CornerRadius, Stroke, Vec2};
 
 impl CastApp {
     pub(crate) fn draw_wave(&mut self, ui: &mut egui::Ui, card_rect: Rect) {
-        if theme_for_id(&self.config.theme).id == "classic" {
-            self.draw_wave_classic(ui);
-            return;
-        }
         if theme_for_id(&self.config.theme).id == "horizon" {
             self.draw_wave_matrix(ui, card_rect);
             return;
@@ -83,15 +79,7 @@ impl CastApp {
             let center_factor = 1.0 - edge_pos.abs() * 0.45;
             let anim_pair = lerp_color(self.anim_secondary, self.anim_eq, center_factor);
             let color = match &self.status {
-                Status::Recording => lerp_color(
-                    anim_pair,
-                    lerp_color(
-                        Color32::from_rgb(190, 60, 70),
-                        Color32::from_rgb(255, 176, 84),
-                        center_factor,
-                    ),
-                    0.55,
-                ),
+                Status::Recording => lerp_color(anim_pair, self.anim_primary, 0.65),
                 Status::Busy(_) => {
                     let sweep = (time * 0.45).rem_euclid(1.0);
                     let sweep_dist = (index as f32 / 31.0 - sweep).abs();

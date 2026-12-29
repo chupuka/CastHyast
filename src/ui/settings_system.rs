@@ -15,7 +15,7 @@ impl CastApp {
         section_card(ui, |ui| {
             let total_w = ui.available_width();
             let gap = 6.0;
-            let slot_w = (total_w - gap * 3.0) / 4.0;
+            let slot_w = (total_w - gap * (THEMES.len() as f32 - 1.0)) / THEMES.len() as f32;
             let slot_h = 44.0;
             let time = ui.ctx().input(|input| input.time) as f32;
             let dt = ui.ctx().input(|input| input.stable_dt.clamp(0.001, 0.05));
@@ -47,44 +47,7 @@ impl CastApp {
                         Color32::from_white_alpha((10.0 + 16.0 * t_clamped) as u8),
                         (26.0 + 110.0 * t_clamped) as u8,
                     );
-                    let center = visual.center();
                     match theme.id {
-                        "classic" => {
-                            painter.circle_filled(
-                                center,
-                                11.0,
-                                scaled_alpha(theme.secondary, 0.85),
-                            );
-                            painter.circle_filled(center, 6.5, scaled_alpha(theme.primary, 0.95));
-                            painter.circle_filled(center, 2.4, theme.eq);
-                        }
-                        "liquid" => {
-                            for pass in 0..2 {
-                                let mut previous = None;
-                                for step in 0..=16 {
-                                    let u = step as f32 / 16.0;
-                                    let x = visual.left() + 4.0 + u * (visual.width() - 8.0);
-                                    let wave_phase =
-                                        if pass == 0 { time * 2.0 } else { -time * 1.4 };
-                                    let wave_freq = if pass == 0 { 9.0 } else { 7.0 };
-                                    let y_offset = if pass == 0 { -2.0 } else { 3.0 };
-                                    let y = center.y
-                                        + y_offset
-                                        + (u * wave_freq + wave_phase).sin() * 3.2;
-                                    let point = egui::pos2(x, y);
-                                    if let Some(prev) = previous {
-                                        let (color, width) = if pass == 0 {
-                                            (theme.primary, 2.0)
-                                        } else {
-                                            (scaled_alpha(theme.secondary, 0.75), 1.5)
-                                        };
-                                        painter
-                                            .line_segment([prev, point], Stroke::new(width, color));
-                                    }
-                                    previous = Some(point);
-                                }
-                            }
-                        }
                         "horizon" => {
                             let panel = Rect::from_min_max(
                                 egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
@@ -157,38 +120,65 @@ impl CastApp {
                                 }
                             }
                         }
-                        _ => {
-                            painter.circle_filled(
-                                center + Vec2::new(-8.0, -3.0),
-                                7.0,
-                                scaled_alpha(theme.primary, 0.65),
+                        "arc" => {
+                            let panel = Rect::from_min_max(
+                                egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
+                                egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
                             );
+                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(16, 11, 17));
+                            for band in 0..5 {
+                                let k = band as f32 / 4.0;
+                                let r = 15.0 - band as f32 * 2.4;
+                                let bc = lerp_color(theme.secondary, theme.primary, 1.0 - k * 0.55);
+                                let origin = egui::pos2(panel.center().x, panel.bottom() + 7.0);
+                                for step in 0..22 {
+                                    let a0 = std::f32::consts::PI + (step as f32 / 22.0) * std::f32::consts::PI;
+                                    let a1 = std::f32::consts::PI + ((step + 1) as f32 / 22.0) * std::f32::consts::PI;
+                                    let p0 = origin + egui::vec2(a0.cos() * r * 1.35, a0.sin() * r * 0.72);
+                                    let p1 = origin + egui::vec2(a1.cos() * r * 1.35, a1.sin() * r * 0.72);
+                                    if rounded_contains_local(p0, panel) && rounded_contains_local(p1, panel) {
+                                        painter.line_segment(
+                                            [p0, p1],
+                                            egui::Stroke::new(1.6, scaled_alpha(bc, 0.45 + 0.45 * (1.0 - k))),
+                                        );
+                                    }
+                                }
+                            }
+                            let shimmer = 0.5 + 0.5 * (time * 1.8).sin();
                             painter.circle_filled(
-                                center + Vec2::new(8.0, 4.0),
-                                6.0,
-                                scaled_alpha(theme.secondary, 0.65),
-                            );
-                            painter.circle_filled(
-                                center + Vec2::new(2.0, -7.0),
-                                4.0,
+                                egui::pos2(panel.center().x, panel.bottom() - 3.0),
+                                2.0 + shimmer * 0.8,
                                 scaled_alpha(theme.eq, 0.8),
                             );
-                            for index in 0..14 {
-                                let fx = ((index * 37 + 11) % 97) as f32 / 97.0;
-                                let fy = ((index * 53 + 7) % 89) as f32 / 89.0;
-                                let point = egui::pos2(
-                                    visual.left() + 4.0 + fx * (visual.width() - 8.0),
-                                    visual.top() + 4.0 + fy * (visual.height() - 8.0),
+                        }
+                        _ => {
+                            let panel = Rect::from_min_max(
+                                egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
+                                egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
+                            );
+                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(6, 10, 20));
+                            for layer in 0..5 {
+                                let k = layer as f32 / 4.0;
+                                let w = (panel.width() * (0.48 - k * 0.06)).max(8.0);
+                                let h = (7.5 - k * 1.2).max(2.0);
+                                let r = Rect::from_center_size(
+                                    egui::pos2(panel.center().x, panel.bottom() - 3.0 - k * 1.4),
+                                    Vec2::new(w, h),
                                 );
-                                let twinkle = 0.6 + 0.4 * (time * 2.0 + index as f32).sin();
-                                painter.circle_filled(
-                                    point,
-                                    0.9,
-                                    Color32::from_white_alpha(
-                                        (140.0 * twinkle).clamp(0.0, 220.0) as u8
-                                    ),
+                                painter.rect_filled(
+                                    r,
+                                    CornerRadius::same(4),
+                                    scaled_alpha(lerp_color(theme.secondary, theme.primary, k), 0.24 + 0.14 * k),
                                 );
                             }
+                            painter.rect_filled(
+                                Rect::from_center_size(
+                                    egui::pos2(panel.center().x, panel.bottom() - 2.5),
+                                    Vec2::new(12.0, 2.0),
+                                ),
+                                CornerRadius::same(2),
+                                scaled_alpha(theme.eq, 0.85),
+                            );
                         }
                     }
                     let response = response.on_hover_text(theme.name);
@@ -465,3 +455,8 @@ fn short_name(name: &str) -> String {
         name.to_string()
     }
 }
+
+fn rounded_contains_local(p: egui::Pos2, rect: Rect) -> bool {
+    p.x >= rect.left() && p.x <= rect.right() && p.y >= rect.top() && p.y <= rect.bottom()
+}
+

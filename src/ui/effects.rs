@@ -26,54 +26,9 @@ impl CastApp {
         };
         self.backgrounds.motion.update_spec(spec_x, spec_y, dt);
         let theme_id = theme_for_id(&self.config.theme).id;
-        if theme_id == "classic" {
-            self.draw_classic_background(ui, rect);
-        } else if theme_id == "horizon" {
-            self.draw_horizon_background(ui, rect);
-        } else if theme_id == "nebula" {
-            self.draw_nebula_background(ui, rect);
-        } else {
-            let now = Instant::now();
-            let dt = self
-                .last_frame
-                .map(|last| now.duration_since(last).as_secs_f32().clamp(0.0, 0.1))
-                .unwrap_or(0.016);
-            self.last_frame = Some(now);
-            self.frame_dt = dt;
-            let level_target = if matches!(self.status, Status::Recording) {
-                self.recorder.level()
-            } else {
-                0.0
-            };
-            let level_k = if level_target > self.current_level {
-                0.35
-            } else {
-                0.14
-            };
-            self.current_level += (level_target - self.current_level) * level_k;
-            let flash = if matches!(self.status, Status::Done) {
-                self.done_at
-                    .map(|at| 0.85 * (-2.0 * at.elapsed().as_secs_f32()).exp())
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let anim_primary = self.anim_primary;
-            let anim_secondary = self.anim_secondary;
-            let vel = self.backgrounds.motion.vel + self.backgrounds.motion.slosh;
-            self.liquid.draw(
-                ui,
-                rect,
-                anim_primary,
-                anim_secondary,
-                LiquidFrame {
-                    level: self.current_level,
-                    recording: matches!(self.status, Status::Recording),
-                    recognizing: matches!(self.status, Status::Busy(_)),
-                    flash,
-                    vel,
-                },
-            );
+        match theme_id {
+            "horizon" => self.draw_horizon_background(ui, rect),
+            other => self.draw_gpu_themed_background(ui, rect, other),
         }
         let painter = ui.painter().clone().with_clip_rect(rect);
         let now = Instant::now();
@@ -123,8 +78,9 @@ impl CastApp {
     }
 
     pub(crate) fn draw_border_glow(&mut self, painter: &egui::Painter, rect: Rect, time: f32) {
+        let (rec_bright, _, _) = record_trio(self.anim_primary, self.anim_eq);
         let (rgb, strength) = match &self.status {
-            Status::Recording => ((255u8, 105u8, 120u8), 1.0f32),
+            Status::Recording => ((rec_bright.r(), rec_bright.g(), rec_bright.b()), 1.0f32),
             Status::Busy(_) => ((140u8, 150u8, 255u8), 0.85f32),
             _ => return,
         };
@@ -180,7 +136,8 @@ impl CastApp {
             if alpha < 2 {
                 continue;
             }
-            let color = Color32::from_rgba_unmultiplied(255, 110, 125, alpha);
+            let shock_col = record_trio(self.anim_primary, self.anim_eq).0;
+            let color = Color32::from_rgba_unmultiplied(shock_col.r(), shock_col.g(), shock_col.b(), alpha);
             for step in 0..72usize {
                 let angle_a = step as f32 / 72.0 * std::f32::consts::TAU;
                 let angle_b = (step + 1) as f32 / 72.0 * std::f32::consts::TAU;

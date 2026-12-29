@@ -75,6 +75,8 @@ impl CastApp {
         }
         self.last_audio_wav = None;
         self.stream_text.clear();
+        self.pause_tracker.reset();
+        self.voice_dust.clear();
         self.local_busy_since = None;
         capture_target_window();
         if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
@@ -86,12 +88,18 @@ impl CastApp {
             }
             match self.recorder.start(&self.config.mic_device) {
                 Ok(()) => {
+                    if self.config.tinyasr_lang == crate::config::TinyAsrLang::Auto {
+                        self.asr_manager.ensure_lid_background(self.config.clone());
+                    }
                     let (sender, receiver) = tokio::sync::mpsc::channel(32);
                     self.events = Some(receiver);
                     self.stream_handle =
                         Some(crate::asr::spawn_stream(
                             std::sync::Arc::clone(&self.asr_manager),
                             self.config.tinyasr_mode,
+                            self.config.tinyasr_lang,
+                            self.config.tinyasr_quality,
+                            self.config.clone(),
                             sender,
                         ));
                     self.status = Status::Recording;
@@ -142,14 +150,16 @@ impl CastApp {
             let taken = self.recorder.stop_take();
             let handle = self.stream_handle.take();
             match (taken, handle) {
-                (Ok((samples, rate)), Some(handle)) => {
-                    let full = crate::asr::to_16k(&samples, rate);
-                    let tail_start = handle.sent_count();
-                    let tail = if full.len() > tail_start { full[tail_start..].to_vec() } else { Vec::new() };
+                (Ok(_), Some(handle)) => {
+                    let raw_tail = self.recorder.take_delta();
+                    let rate = self.recorder.sample_rate();
                     self.local_busy_since = Some(Instant::now());
-                    handle.finish(tail);
+                    handle.finish(&raw_tail, rate);
                 }
-                _ => {
+                (_, handle_opt) => {
+                    if let Some(handle) = handle_opt {
+                        handle.cancel();
+                    }
                     self.events = None;
                     self.stream_text.clear();
                     self.local_busy_since = None;
@@ -175,6 +185,7 @@ impl CastApp {
             handle.cancel();
         }
         self.stream_text.clear();
+        self.pause_tracker.reset();
         self.events = None;
         self.local_busy_since = None;
         self.recorder.discard();
@@ -183,8 +194,8 @@ impl CastApp {
     }
 
     pub(crate) fn poll_local_stream(&mut self) {
-        if !matches!(self.status, Status::Recording)
-            || self.config.tinyasr_mode != crate::config::TinyAsrMode::Stream
+        if self.config.asr_mode != crate::config::AsrMode::LocalTinyAsr
+            || !matches!(self.status, Status::Recording)
             || self.stream_handle.is_none()
         {
             return;
@@ -193,12 +204,20 @@ impl CastApp {
         if !due {
             return;
         }
-        let Some((samples, rate)) = self.recorder.snapshot() else {
+        let rate = self.recorder.sample_rate();
+        let raw_new = self.recorder.take_delta();
+        if raw_new.is_empty() {
             return;
-        };
-        let full = crate::asr::to_16k(&samples, rate);
+        }
         if let Some(handle) = self.stream_handle.as_mut() {
-            handle.offer(&full);
+            handle.offer_raw(&raw_new, rate);
+        }
+        if self.config.tinyasr_auto_stop {
+            let rms = crate::asr::pause::rms_i16(&raw_new);
+            let dur_secs = raw_new.len() as f32 / rate.max(1) as f32;
+            if self.pause_tracker.feed(rms, dur_secs) {
+                self.stop_recording();
+            }
         }
     }
 

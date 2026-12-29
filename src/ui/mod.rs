@@ -1,13 +1,13 @@
 pub mod anim;
 pub mod backgrounds;
-pub mod classic;
+pub mod dust_reveal;
 pub mod effects;
+pub mod gpu_bg;
 pub mod error_pill;
 pub mod header;
 pub mod icons;
 pub mod input;
 pub mod motion;
-pub mod nebula;
 pub mod settings;
 pub mod settings_llm;
 pub mod settings_local;
@@ -19,6 +19,7 @@ pub mod spring;
 pub mod stream_text;
 pub mod state;
 pub mod theme;
+pub mod voice_dust;
 pub mod wave;
 pub mod widgets;
 
@@ -169,8 +170,11 @@ impl CastApp {
         let fade_factor = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
         self.draw_header(ui, fade_factor);
         ui.add_space(6.0);
-        self.draw_wave(ui, card_rect);
-        self.draw_stream_text(ui);
+        if self.voice_dust_active() {
+            self.draw_voice_dust_stage(ui, card_rect);
+        } else {
+            self.draw_wave(ui, card_rect);
+        }
         self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
         if self.update_version.is_some() {
@@ -353,7 +357,7 @@ impl CastApp {
             && matches!(self.status, Status::Recording)
             && !self.show_settings
         {
-            29.0
+            54.0
         } else {
             0.0
         };
@@ -560,9 +564,7 @@ impl CastApp {
             let radius = CARD_R as f32;
             let segments = 128usize;
             let head = (time * 0.26).rem_euclid(1.0);
-            let coral = Color32::from_rgb(250, 110, 108);
-            let crimson = Color32::from_rgb(238, 88, 106);
-            let glint_white = Color32::from_rgb(255, 238, 232);
+            let (coral, crimson, glint_white) = record_trio(self.anim_primary, self.anim_eq);
             let mut mesh = egui::epaint::Mesh {
                 indices: Vec::with_capacity(segments * 18),
                 vertices: Vec::with_capacity((segments + 1) * 4),

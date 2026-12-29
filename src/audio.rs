@@ -1,4 +1,7 @@
 use crate::api::WorkerEvent;
+mod buffer;
+
+use buffer::AudioBuffer;
 use crate::config::AppConfig;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
@@ -26,7 +29,7 @@ pub struct Recorder {
     level: Arc<AtomicU32>,
     start_ack: Option<mpsc::Receiver<Result<(), String>>>,
     last_wav: Arc<Mutex<Option<Vec<u8>>>>,
-    samples: Arc<Mutex<Vec<i16>>>,
+    samples: Arc<AudioBuffer>,
     sample_rate: Arc<AtomicU32>,
 }
 
@@ -37,7 +40,7 @@ impl Recorder {
         let thread_level = Arc::clone(&level);
         let last_wav: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let thread_last_wav = Arc::clone(&last_wav);
-        let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 300)));
+        let samples: Arc<AudioBuffer> = Arc::new(AudioBuffer::new());
         let thread_samples = Arc::clone(&samples);
         let sample_rate = Arc::new(AtomicU32::new(16_000));
         let thread_rate = Arc::clone(&sample_rate);
@@ -98,12 +101,12 @@ impl Recorder {
         let _ = self.tx.send(AudioCmd::Cancel);
     }
 
-    pub fn snapshot(&self) -> Option<(Vec<i16>, u32)> {
-        let locked = self.samples.lock().ok()?;
-        if locked.is_empty() {
-            return None;
-        }
-        Some((locked.clone(), self.sample_rate.load(Ordering::Relaxed)))
+    pub fn take_delta(&self) -> Vec<i16> {
+        self.samples.take_delta()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
     }
 
     pub fn stop_take(&mut self) -> Result<(Vec<i16>, u32), String> {
@@ -148,7 +151,7 @@ fn run_loop(
     handle: tokio::runtime::Handle,
     level: Arc<AtomicU32>,
     last_wav: Arc<Mutex<Option<Vec<u8>>>>,
-    samples: Arc<Mutex<Vec<i16>>>,
+    samples: Arc<AudioBuffer>,
     sample_rate: Arc<AtomicU32>,
 ) {
     let mut stream: Option<Stream> = None;
@@ -178,10 +181,7 @@ fn run_loop(
                     drop(active);
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
-                let raw = match samples.lock() {
-                    Ok(mut locked) => std::mem::take(&mut *locked),
-                    Err(_) => Vec::new(),
-                };
+                let raw = samples.take_all();
                 let config = *config;
                 match build_wav_blocking(&raw, sample_rate.load(Ordering::Relaxed)) {
                     Ok(wav) => {
@@ -202,10 +202,7 @@ fn run_loop(
                     drop(active);
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
-                let raw = match samples.lock() {
-                    Ok(mut locked) => std::mem::take(&mut *locked),
-                    Err(_) => Vec::new(),
-                };
+                let raw = samples.take_all();
                 let _ = ack.send((raw, sample_rate.load(Ordering::Relaxed)));
             }
             AudioCmd::Cancel => {
@@ -214,9 +211,7 @@ fn run_loop(
                     drop(active);
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
-                if let Ok(mut locked) = samples.lock() {
-                    locked.clear();
-                }
+                samples.clear();
             }
         }
     }
@@ -244,7 +239,7 @@ pub fn list_input_devices() -> Vec<String> {
 }
 
 fn start_stream(
-    samples: &Arc<Mutex<Vec<i16>>>,
+    samples: &Arc<AudioBuffer>,
     level: &Arc<AtomicU32>,
     sample_rate: &mut u32,
     device_name: &str,
@@ -264,13 +259,7 @@ fn start_stream(
         .default_input_config()
         .map_err(|e| format!("Нет входной конфигурации микрофона: {e}"))?;
     *sample_rate = supported.sample_rate();
-    let needed = (*sample_rate as usize * 300).max(16_000 * 300);
-    if let Ok(mut locked) = samples.lock() {
-        locked.clear();
-        if locked.capacity() < needed {
-            *locked = Vec::with_capacity(needed);
-        }
-    }
+    samples.clear();
     level.store(0.0f32.to_bits(), Ordering::Relaxed);
     let channels = supported.channels() as usize;
     if channels == 0 {
@@ -333,19 +322,20 @@ fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    samples: Arc<Mutex<Vec<i16>>>,
+    samples: Arc<AudioBuffer>,
     level: Arc<AtomicU32>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
+    let mut mono: Vec<i16> = Vec::with_capacity(4096);
     device
         .build_input_stream(
             config,
             move |data: &[T], _info: &cpal::InputCallbackInfo| {
                 let channels = channels.max(1);
-                let mut buffer = samples.try_lock().ok();
+                mono.clear();
                 let mut sum_sq = 0.0f32;
                 let mut count = 0usize;
                 let mut peak = 0.0f32;
@@ -359,10 +349,9 @@ where
                     let value = sum / chunk.len() as f32;
                     sum_sq += value * value;
                     count += 1;
-                    if let Some(buffer) = buffer.as_mut() {
-                        buffer.push((value.clamp(-1.0, 1.0) * 32_767.0) as i16);
-                    }
+                    mono.push((value.clamp(-1.0, 1.0) * 32_767.0) as i16);
                 }
+                samples.push_mono(&mono);
                 if count > 0 {
                     let rms = (sum_sq / count as f32).sqrt().min(1.0);
                     let lvl = if rms < 0.008 && peak < 0.02 {

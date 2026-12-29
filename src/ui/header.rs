@@ -42,6 +42,7 @@ impl CastApp {
             0.22,
         );
         let painter = ui.painter();
+        let (rec_bright, _, _) = record_trio(self.anim_primary, self.anim_eq);
         if recording_t > 0.01 {
             let lvl = self.current_level.clamp(0.0, 1.0);
             let breath = 0.5 + 0.5 * (time * 4.2).sin();
@@ -53,7 +54,7 @@ impl CastApp {
                 painter.circle_filled(
                     rect.center(),
                     r,
-                    Color32::from_rgba_unmultiplied(250, 96, 108, alpha),
+                    Color32::from_rgba_unmultiplied(rec_bright.r(), rec_bright.g(), rec_bright.b(), alpha),
                 );
             }
         }
@@ -82,7 +83,7 @@ impl CastApp {
             painter.circle_stroke(
                 rect.center(),
                 ring_radius,
-                Stroke::new(1.3, Color32::from_rgba_unmultiplied(244, 63, 94, alpha)),
+                Stroke::new(1.3, Color32::from_rgba_unmultiplied(rec_bright.r(), rec_bright.g(), rec_bright.b(), alpha)),
             );
         }
         if busy_t > 0.01 {
@@ -95,7 +96,7 @@ impl CastApp {
             );
         }
         let base_color = match &self.status {
-            Status::Recording => C_RED,
+            Status::Recording => rec_bright,
             Status::Busy(_) => C_BLUE,
             Status::Done => C_GREEN,
             Status::Error(_) => C_RED,

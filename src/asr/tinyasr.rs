@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 pub const MODEL_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz";
 pub const VAD_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
-pub const LANGS: [&str; 2] = ["ru", "en"];
 pub const FINAL_TIMEOUT_SECS: u64 = 45;
 
 pub fn model_dir() -> PathBuf {
@@ -42,25 +41,18 @@ fn non_empty(path: &PathBuf) -> bool {
     std::fs::metadata(path).map(|meta| meta.is_file() && meta.len() > 0).unwrap_or(false)
 }
 
-pub fn to_16k(samples: &[i16], src_rate: u32) -> Vec<f32> {
-    if src_rate == 0 || samples.is_empty() {
-        return Vec::new();
-    }
-    if src_rate == 16_000 {
-        return samples.iter().map(|sample| f32::from(*sample) / 32_768.0).collect();
-    }
-    let out_len = samples.len() * 16_000 / src_rate as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for index in 0..out_len {
-        let pos = index as f64 * f64::from(src_rate) / 16_000.0;
-        let base = pos.floor() as usize;
-        let frac = (pos - base as f64) as f32;
-        let a = f32::from(samples[base.min(samples.len() - 1)]) / 32_768.0;
-        let next = (base + 1).min(samples.len() - 1);
-        let b = f32::from(samples[next]) / 32_768.0;
-        out.push(a + (b - a) * frac);
-    }
-    out
+fn warmup_models(models: &tinyasr::Models) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let options = tinyasr::Options { beam: 1, low_cpu: true, ..Default::default() };
+        let mut session = tinyasr::Session::new(models, &["ru"], options);
+        let mut audio = vec![0.0f32; 19_200];
+        for (i, sample) in audio.iter_mut().enumerate() {
+            let x = i as f32;
+            *sample = (x * 0.017).sin() * 0.02 + (x * 0.113).cos() * 0.01;
+        }
+        let _ = session.push(&audio);
+        let _ = session.finish();
+    }));
 }
 
 pub fn words_to_text(words: &[tinyasr::Word]) -> String {
@@ -119,16 +111,45 @@ pub struct ModelManager {
     handle: tokio::runtime::Handle,
     progress: Arc<DownloadProgress>,
     models: Mutex<Option<Arc<tinyasr::Models>>>,
+    lid: Arc<crate::asr::lid::LidManager>,
+    last_audio_ms: AtomicU64,
+    last_infer_ms: AtomicU64,
+    last_rtf_ready: AtomicBool,
 }
 
 impl ModelManager {
     pub fn new(handle: tokio::runtime::Handle) -> Self {
         Self {
             preload_started: AtomicBool::new(false),
-            handle,
+            handle: handle.clone(),
             progress: Arc::new(DownloadProgress::new()),
             models: Mutex::new(None),
+            lid: Arc::new(crate::asr::lid::LidManager::new(handle.clone())),
+            last_audio_ms: AtomicU64::new(0),
+            last_infer_ms: AtomicU64::new(0),
+            last_rtf_ready: AtomicBool::new(false),
         }
+    }
+
+    pub fn last_rtf_text(&self) -> Option<String> {
+        if !self.last_rtf_ready.load(Ordering::Relaxed) {
+            return None;
+        }
+        let audio_ms = self.last_audio_ms.load(Ordering::Relaxed);
+        let infer_ms = self.last_infer_ms.load(Ordering::Relaxed);
+        Some(format!(
+            "{:.1} с за {:.2} с",
+            audio_ms as f64 / 1000.0,
+            infer_ms as f64 / 1000.0
+        ))
+    }
+
+    fn record_rtf(&self, audio_samples: usize, infer: Duration) {
+        let audio_ms = (audio_samples as u64).saturating_mul(1000) / 16_000;
+        let infer_ms = infer.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.last_audio_ms.store(audio_ms, Ordering::Relaxed);
+        self.last_infer_ms.store(infer_ms, Ordering::Relaxed);
+        self.last_rtf_ready.store(true, Ordering::Relaxed);
     }
 
     pub fn status(&self) -> ModelStatus {
@@ -154,6 +175,14 @@ impl ModelManager {
 
     pub fn is_downloading(&self) -> bool {
         self.progress.state.load(Ordering::Relaxed) == STATE_DOWNLOADING
+    }
+
+    pub fn lid_status(&self) -> crate::asr::lid::LidStatus {
+        self.lid.status()
+    }
+
+    pub fn ensure_lid_background(&self, config: AppConfig) {
+        self.lid.spawn_background(config);
     }
 
     pub fn models_cached(&self) -> bool {
@@ -202,6 +231,8 @@ impl ModelManager {
         let _ = std::fs::remove_file(vad_path());
         let _ = std::fs::remove_file(part_path(&vad_path()));
         *self.models.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.lid.remove();
+        self.last_rtf_ready.store(false, Ordering::Relaxed);
         self.preload_started.store(false, Ordering::Relaxed);
         self.progress.received.store(0, Ordering::Relaxed);
         self.progress.total.store(0, Ordering::Relaxed);
@@ -243,18 +274,15 @@ impl ModelManager {
             Err(payload) => return Err(format!("Сбой инициализации модели: {}", panic_text(payload))),
         };
         let mut models = loaded.map_err(|e| format!("Не удалось загрузить локальную модель: {e}"))?;
-        let threads = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(4)
-            .clamp(2, 6);
-        models.set_threads(threads);
+        models.set_threads(4);
+        warmup_models(&models);
         let models = Arc::new(models);
         *cache = Some(Arc::clone(&models));
         Ok(models)
     }
 }
 
-fn decompress_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decompress_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
         return Ok(bytes.to_vec());
     }
@@ -335,29 +363,43 @@ enum StreamCmd {
 
 pub struct StreamHandle {
     tx: mpsc::Sender<StreamCmd>,
-    sent: usize,
+    resampler: Option<crate::asr::resample::SincResampler>,
+    src_rate: u32,
     last_poll: Instant,
 }
 
 impl StreamHandle {
-    pub fn offer(&mut self, full: &[f32]) {
-        if full.len() > self.sent {
-            let _ = self.tx.send(StreamCmd::Push(full[self.sent..].to_vec()));
-            self.sent = full.len();
-            self.last_poll = Instant::now();
+    fn resampler_for(&mut self, rate: u32) -> &mut crate::asr::resample::SincResampler {
+        if self.src_rate != rate || self.resampler.is_none() {
+            self.resampler = Some(crate::asr::resample::SincResampler::new(rate, 16_000));
+            self.src_rate = rate;
         }
+        self.resampler.as_mut().expect("ресемплер создан")
     }
 
-    pub fn sent_count(&self) -> usize {
-        self.sent
+    pub fn offer_raw(&mut self, raw: &[i16], rate: u32) {
+        if !raw.is_empty() {
+            let chunk = self.resampler_for(rate).push(raw);
+            if !chunk.is_empty() {
+                let _ = self.tx.send(StreamCmd::Push(chunk));
+            }
+        }
+        self.last_poll = Instant::now();
     }
 
     pub fn due(&self) -> bool {
-        self.last_poll.elapsed() >= std::time::Duration::from_millis(600)
+        self.last_poll.elapsed() >= Duration::from_millis(250)
     }
 
-    pub fn finish(self, full_tail: Vec<f32>) {
-        let _ = self.tx.send(StreamCmd::Finish(full_tail));
+    pub fn finish(mut self, raw_tail: &[i16], rate: u32) {
+        let mut tail = Vec::new();
+        if !raw_tail.is_empty() {
+            tail = self.resampler_for(rate).push(raw_tail);
+        }
+        if let Some(resampler) = self.resampler.as_mut() {
+            tail.extend(resampler.finish());
+        }
+        let _ = self.tx.send(StreamCmd::Finish(tail));
     }
 
     pub fn cancel(self) {
@@ -368,9 +410,13 @@ impl StreamHandle {
 pub fn spawn_stream(
     manager: Arc<ModelManager>,
     mode: crate::config::TinyAsrMode,
+    lang: crate::config::TinyAsrLang,
+    quality: crate::config::TinyAsrQuality,
+    config: AppConfig,
     events: tokio::sync::mpsc::Sender<WorkerEvent>,
 ) -> StreamHandle {
     let (tx, rx) = mpsc::channel();
+    let beam = quality.beam();
     let stage = match mode {
         crate::config::TinyAsrMode::Batch => "Этап «Пакетное распознавание аудио»",
         crate::config::TinyAsrMode::Stream => "Этап «Потоковый декод аудио»",
@@ -378,15 +424,20 @@ pub fn spawn_stream(
     std::thread::spawn(move || {
         let fallback_events = events.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mode {
-            crate::config::TinyAsrMode::Batch => run_batch_pipeline(manager, rx, events),
-            crate::config::TinyAsrMode::Stream => run_stream_pipeline(manager, rx, events),
+            crate::config::TinyAsrMode::Batch => run_batch_pipeline(manager, rx, lang, beam, config, events),
+            crate::config::TinyAsrMode::Stream => run_stream_pipeline(manager, rx, lang, beam, config, events),
         }));
         if let Err(payload) = result {
             let _ = fallback_events
                 .blocking_send(WorkerEvent::Failed(stage_error(stage, panic_text(payload))));
         }
     });
-    StreamHandle { tx, sent: 0, last_poll: Instant::now() }
+    StreamHandle {
+        tx,
+        resampler: None,
+        src_rate: 0,
+        last_poll: Instant::now(),
+    }
 }
 
 fn stage_error(stage: &str, reason: impl std::fmt::Display) -> String {
@@ -432,9 +483,24 @@ fn load_models_stage(manager: &ModelManager) -> Result<Arc<tinyasr::Models>, Str
     }
 }
 
+fn resolve_auto_lang(
+    manager: &ModelManager,
+    config: &AppConfig,
+    audio_16k: &[f32],
+) -> Result<&'static str, String> {
+    let lid = manager.lid.ensure_lid(config)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::asr::lid::detect_ru_en(&lid, audio_16k)
+    }))
+    .map_err(|payload| stage_error("Этап «Определение языка tinylid»", panic_text(payload)))
+}
+
 fn run_batch_pipeline(
     manager: Arc<ModelManager>,
     rx: mpsc::Receiver<StreamCmd>,
+    lang: crate::config::TinyAsrLang,
+    beam: usize,
+    config: AppConfig,
     events: tokio::sync::mpsc::Sender<WorkerEvent>,
 ) {
     let mut audio: Vec<f32> = Vec::new();
@@ -449,8 +515,15 @@ fn run_batch_pipeline(
         };
         audio.extend_from_slice(&tail);
         let outcome = (|| -> Result<String, String> {
+            let chosen_lang = match lang.code() {
+                Some(code) => code,
+                None => resolve_auto_lang(&manager, &config, &audio)?,
+            };
             let models = load_models_stage(&manager)?;
-            let raw = run_batch_pass(&models, audio)?;
+            let audio_samples = audio.len();
+            let started = Instant::now();
+            let raw = run_batch_pass(&models, audio, chosen_lang, beam)?;
+            manager.record_rtf(audio_samples, started.elapsed());
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 Err(stage_error("Этап «Пакетное распознавание аудио»", "речь не распознана"))
@@ -467,7 +540,12 @@ fn run_batch_pipeline(
     }
 }
 
-fn run_batch_pass(models: &Arc<tinyasr::Models>, audio: Vec<f32>) -> Result<String, String> {
+fn run_batch_pass(
+    models: &Arc<tinyasr::Models>,
+    audio: Vec<f32>,
+    lang: &'static str,
+    beam: usize,
+) -> Result<String, String> {
     if audio.len() < 1600 {
         return Err(stage_error("Этап «Пакетное распознавание аудио»", "запись короче 0.1 с"));
     }
@@ -477,7 +555,7 @@ fn run_batch_pass(models: &Arc<tinyasr::Models>, audio: Vec<f32>) -> Result<Stri
         .name("tinyasr-batch-pass".to_string())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                transcribe_batch(&models, &audio)
+                transcribe_batch(&models, &audio, lang, beam)
             }));
             let _ = tx.send(result);
         });
@@ -498,9 +576,9 @@ fn run_batch_pass(models: &Arc<tinyasr::Models>, audio: Vec<f32>) -> Result<Stri
     }
 }
 
-fn transcribe_batch(models: &tinyasr::Models, audio: &[f32]) -> String {
-    let langs = ["ru", "en"];
-    let mut transcription = tinyasr::Transcription::new(models, audio, &langs, 2);
+fn transcribe_batch(models: &tinyasr::Models, audio: &[f32], lang: &str, beam: usize) -> String {
+    let langs = [lang];
+    let mut transcription = tinyasr::Transcription::new(models, audio, &langs, beam);
     let mut words: Vec<tinyasr::Word> = Vec::new();
     for piece in transcription.by_ref() {
         words.extend(piece);
@@ -508,9 +586,41 @@ fn transcribe_batch(models: &tinyasr::Models, audio: &[f32]) -> String {
     words_to_text(&words)
 }
 
+fn make_stream_session<'m>(
+    models: &'m tinyasr::Models,
+    lang: &'static str,
+    beam: usize,
+) -> Result<tinyasr::Session<'m>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let options = tinyasr::Options { beam, low_cpu: true, ..Default::default() };
+        tinyasr::Session::new(models, &[lang], options)
+    }))
+    .map_err(|payload| {
+        stage_error("Этап «Создание потоковой сессии TinyASR»", panic_text(payload))
+    })
+}
+
+fn stream_push(
+    session: &mut tinyasr::Session<'_>,
+    audio: &[f32],
+    committed: &mut Vec<tinyasr::Word>,
+    partial: &mut Vec<tinyasr::Word>,
+) -> Result<String, String> {
+    if audio.is_empty() {
+        return Ok(current_stream_text(committed, partial));
+    }
+    let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.push(audio)))
+        .map_err(|payload| stage_error("Этап «Потоковый декод аудио»", panic_text(payload)))?;
+    apply_stream_events(batch, committed, partial);
+    Ok(current_stream_text(committed, partial))
+}
+
 fn run_stream_pipeline(
     manager: Arc<ModelManager>,
     rx: mpsc::Receiver<StreamCmd>,
+    lang: crate::config::TinyAsrLang,
+    beam: usize,
+    config: AppConfig,
     events: tokio::sync::mpsc::Sender<WorkerEvent>,
 ) {
     let models = match load_models_stage(&manager) {
@@ -520,78 +630,129 @@ fn run_stream_pipeline(
             return;
         }
     };
-    let options = tinyasr::Options { beam: 1, low_cpu: true, ..Default::default() };
-    let mut session = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tinyasr::Session::new(&models, &LANGS, options)
-    })) {
-        Ok(session) => session,
-        Err(payload) => {
-            let _ = events.blocking_send(WorkerEvent::Failed(stage_error(
-                "Этап «Создание потоковой сессии TinyASR»",
-                panic_text(payload),
-            )));
-            return;
-        }
+    let mut session: Option<tinyasr::Session<'_>> = match lang.code() {
+        Some(code) => match make_stream_session(&models, code, beam) {
+            Ok(session) => Some(session),
+            Err(error) => {
+                let _ = events.blocking_send(WorkerEvent::Failed(error));
+                return;
+            }
+        },
+        None => None,
     };
+    let mut startup_audio: Vec<f32> = Vec::new();
     let mut committed: Vec<tinyasr::Word> = Vec::new();
     let mut partial: Vec<tinyasr::Word> = Vec::new();
+    let mut infer_time = Duration::ZERO;
+    let mut total_samples = 0usize;
+
     while let Ok(first) = rx.recv() {
         let (merged_push, finish_tail, cancelled) = drain_commands(&rx, first);
         if cancelled {
             return;
         }
+        let is_finish = finish_tail.is_some();
+        let mut incoming = merged_push;
         if let Some(tail) = finish_tail {
-            let mut tail_audio = merged_push;
-            tail_audio.extend_from_slice(&tail);
-            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !tail_audio.is_empty() {
-                    let batch = session.push(&tail_audio);
-                    apply_stream_events(batch, &mut committed, &mut partial);
+            incoming.extend_from_slice(&tail);
+        }
+
+        if session.is_none() {
+            startup_audio.extend_from_slice(&incoming);
+            if !is_finish && startup_audio.len() < 19_200 {
+                continue;
+            }
+            let chosen_lang = match resolve_auto_lang(&manager, &config, &startup_audio) {
+                Ok(code) => code,
+                Err(error) => {
+                    let _ = events.blocking_send(WorkerEvent::Failed(error));
+                    return;
                 }
-                let final_batch = session.finish();
-                apply_stream_events(final_batch, &mut committed, &mut partial);
-                current_stream_text(&committed, &partial)
-            }));
-            let outcome = match finished {
+            };
+            session = match make_stream_session(&models, chosen_lang, beam) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    let _ = events.blocking_send(WorkerEvent::Failed(error));
+                    return;
+                }
+            };
+            let push_started = Instant::now();
+            let text = stream_push(
+                session.as_mut().expect("сессия только что создана"),
+                &startup_audio,
+                &mut committed,
+                &mut partial,
+            );
+            infer_time += push_started.elapsed();
+            total_samples += startup_audio.len();
+            startup_audio.clear();
+            match text {
                 Ok(text) => {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        Err(stage_error("Этап «Завершение потокового распознавания»", "речь не распознана"))
-                    } else {
-                        Ok(trimmed.to_string())
+                    manager.record_rtf(total_samples, infer_time);
+                    if !is_finish {
+                        if !text.trim().is_empty() {
+                            let _ = events.try_send(WorkerEvent::Partial(text));
+                        }
+                        continue;
                     }
                 }
-                Err(payload) => Err(stage_error("Этап «Завершение потокового распознавания»", panic_text(payload))),
-            };
-            let event = match outcome {
-                Ok(text) => WorkerEvent::Done(text),
-                Err(error) => WorkerEvent::Failed(error),
-            };
-            let _ = events.blocking_send(event);
-            return;
-        }
-        if merged_push.is_empty() {
-            continue;
-        }
-        let pushed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session.push(&merged_push)
-        }));
-        match pushed {
-            Ok(batch) => {
-                apply_stream_events(batch, &mut committed, &mut partial);
-                let text = current_stream_text(&committed, &partial);
-                if !text.trim().is_empty() {
-                    let _ = events.try_send(WorkerEvent::Partial(text));
+                Err(error) => {
+                    let _ = events.blocking_send(WorkerEvent::Failed(error));
+                    return;
                 }
             }
-            Err(payload) => {
-                let _ = events.blocking_send(WorkerEvent::Failed(stage_error(
-                    "Этап «Потоковый декод аудио»",
-                    panic_text(payload),
-                )));
-                return;
+        } else {
+            let push_started = Instant::now();
+            let text = stream_push(
+                session.as_mut().expect("сессия существует"),
+                &incoming,
+                &mut committed,
+                &mut partial,
+            );
+            infer_time += push_started.elapsed();
+            total_samples += incoming.len();
+            match text {
+                Ok(text) => {
+                    manager.record_rtf(total_samples, infer_time);
+                    if !is_finish {
+                        if !text.trim().is_empty() {
+                            let _ = events.try_send(WorkerEvent::Partial(text));
+                        }
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    let _ = events.blocking_send(WorkerEvent::Failed(error));
+                    return;
+                }
             }
         }
+
+        let fin_started = Instant::now();
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let final_batch = session.as_mut().expect("сессия для завершения").finish();
+            apply_stream_events(final_batch, &mut committed, &mut partial);
+            current_stream_text(&committed, &partial)
+        }));
+        infer_time += fin_started.elapsed();
+        let outcome = match finished {
+            Ok(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    Err(stage_error("Этап «Завершение потокового распознавания»", "речь не распознана"))
+                } else {
+                    manager.record_rtf(total_samples, infer_time);
+                    Ok(trimmed.to_string())
+                }
+            }
+            Err(payload) => Err(stage_error("Этап «Завершение потокового распознавания»", panic_text(payload))),
+        };
+        let event = match outcome {
+            Ok(text) => WorkerEvent::Done(text),
+            Err(error) => WorkerEvent::Failed(error),
+        };
+        let _ = events.blocking_send(event);
+        return;
     }
 }
 

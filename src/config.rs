@@ -55,6 +55,45 @@ pub enum TinyAsrMode {
     Stream,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TinyAsrLang {
+    #[default]
+    #[serde(rename = "ru")]
+    Ru,
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+impl TinyAsrLang {
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::Ru => Some("ru"),
+            Self::En => Some("en"),
+            Self::Auto => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TinyAsrQuality {
+    #[default]
+    #[serde(rename = "fast")]
+    Fast,
+    #[serde(rename = "accurate")]
+    Accurate,
+}
+
+impl TinyAsrQuality {
+    pub fn beam(self) -> usize {
+        match self {
+            Self::Fast => 1,
+            Self::Accurate => 2,
+        }
+    }
+}
+
 fn d_asr_mode() -> AsrMode {
     AsrMode::CloudApi
 }
@@ -82,7 +121,7 @@ fn d_true() -> bool {
     true
 }
 fn d_theme() -> String {
-    "classic".to_string()
+    "horizon".to_string()
 }
 fn d_repo() -> String {
     "chupuka/CastHyast".to_string()
@@ -123,6 +162,12 @@ pub struct AppConfig {
     pub asr_mode: AsrMode,
     #[serde(default)]
     pub tinyasr_mode: TinyAsrMode,
+    #[serde(default)]
+    pub tinyasr_lang: TinyAsrLang,
+    #[serde(default)]
+    pub tinyasr_quality: TinyAsrQuality,
+    #[serde(default)]
+    pub tinyasr_auto_stop: bool,
     #[serde(default = "d_true")]
     pub auto_insert: bool,
     #[serde(default = "d_true")]
@@ -154,6 +199,9 @@ impl Default for AppConfig {
             mode: RecordMode::Toggle,
             asr_mode: d_asr_mode(),
             tinyasr_mode: TinyAsrMode::Batch,
+            tinyasr_lang: TinyAsrLang::Ru,
+            tinyasr_quality: TinyAsrQuality::Fast,
+            tinyasr_auto_stop: false,
             auto_insert: true,
             close_to_tray: true,
             mic_device: String::new(),
@@ -187,6 +235,14 @@ impl AppConfig {
     fn read(path: &PathBuf) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let old_theme = value.get("theme").and_then(|item| item.as_str());
+        if matches!(old_theme, Some("liquid" | "classic")) {
+            value["theme"] = serde_json::Value::String("horizon".to_string());
+        } else if matches!(old_theme, Some("nebula" | "pulse")) {
+            value["theme"] = serde_json::Value::String("glow".to_string());
+        } else if matches!(old_theme, Some("pixel")) {
+            value["theme"] = serde_json::Value::String("arc".to_string());
+        }
         if let Some(map) = value.as_object_mut() {
             if !map.contains_key("proxy_mode") {
                 let has_proxy = map
