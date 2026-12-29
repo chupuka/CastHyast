@@ -1,6 +1,8 @@
+
+use super::settings_extra::advanced_section;
 use super::*;
-use crate::config::RecordMode;
-use egui::{Align2, Color32, FontId};
+use crate::config::{PasteSuffix, RecordMode};
+use egui::{Align2, Color32, CornerRadius, FontId, Stroke};
 
 impl CastApp {
     pub(crate) fn draw_system_tab(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
@@ -53,7 +55,11 @@ impl CastApp {
                                 egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
                                 egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
                             );
-                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(14, 16, 20));
+                            painter.rect_filled(
+                                panel,
+                                CornerRadius::same(6),
+                                Color32::from_rgb(14, 16, 20),
+                            );
                             let cols = 12usize;
                             let rows = 4usize;
                             let step_x = (panel.width() - 6.0) / cols as f32;
@@ -63,15 +69,14 @@ impl CastApp {
                                 let u = col as f32 / (cols - 1) as f32;
                                 let edge = (u - 0.5) * 2.0;
                                 let bell = (-edge * edge * 3.0).exp();
-                                let wave = (0.22 + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
-                                    .clamp(0.0, 1.0);
+                                let wave = (0.22
+                                    + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
+                                .clamp(0.0, 1.0);
                                 let x = panel.left() + 3.0 + (col as f32 + 0.5) * step_x;
                                 for row in 0..rows {
                                     let y = base_y - row as f32 * step_y;
-                                    let rect = Rect::from_center_size(
-                                        egui::pos2(x, y),
-                                        Vec2::splat(1.5),
-                                    );
+                                    let rect =
+                                        Rect::from_center_size(egui::pos2(x, y), Vec2::splat(1.5));
                                     if wave * rows as f32 > row as f32 + 0.35 {
                                         let c = lerp_color(
                                             theme.primary,
@@ -98,14 +103,17 @@ impl CastApp {
                                 let u = col as f32 / (cols - 1) as f32;
                                 let edge = (u - 0.5) * 2.0;
                                 let bell = (-edge * edge * 3.0).exp();
-                                let wave = (0.22 + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
-                                    .clamp(0.0, 1.0);
+                                let wave = (0.22
+                                    + 0.72 * bell * (0.5 + 0.5 * (time * 3.0 - u * 7.0).sin()))
+                                .clamp(0.0, 1.0);
                                 let x = panel.left() + 3.0 + (col as f32 + 0.5) * step_x;
                                 let start_y = base_y - wave * rows as f32 * step_y;
                                 let top_y = panel.top() + 3.0;
                                 let y = start_y + (top_y - start_y) * age;
-                                let alpha = ((age * 6.0).min(1.0) * (1.0 - age) * (1.0 - age) * 230.0)
-                                    .clamp(0.0, 255.0) as u8;
+                                let alpha =
+                                    ((age * 6.0).min(1.0) * (1.0 - age) * (1.0 - age) * 230.0)
+                                        .clamp(0.0, 255.0)
+                                        as u8;
                                 if alpha > 3 {
                                     painter.rect_filled(
                                         Rect::from_center_size(egui::pos2(x, y), Vec2::splat(1.4)),
@@ -125,21 +133,34 @@ impl CastApp {
                                 egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
                                 egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
                             );
-                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(16, 11, 17));
+                            painter.rect_filled(
+                                panel,
+                                CornerRadius::same(6),
+                                Color32::from_rgb(16, 11, 17),
+                            );
                             for band in 0..5 {
                                 let k = band as f32 / 4.0;
                                 let r = 15.0 - band as f32 * 2.4;
                                 let bc = lerp_color(theme.secondary, theme.primary, 1.0 - k * 0.55);
                                 let origin = egui::pos2(panel.center().x, panel.bottom() + 7.0);
                                 for step in 0..22 {
-                                    let a0 = std::f32::consts::PI + (step as f32 / 22.0) * std::f32::consts::PI;
-                                    let a1 = std::f32::consts::PI + ((step + 1) as f32 / 22.0) * std::f32::consts::PI;
-                                    let p0 = origin + egui::vec2(a0.cos() * r * 1.35, a0.sin() * r * 0.72);
-                                    let p1 = origin + egui::vec2(a1.cos() * r * 1.35, a1.sin() * r * 0.72);
-                                    if rounded_contains_local(p0, panel) && rounded_contains_local(p1, panel) {
+                                    let a0 = std::f32::consts::PI
+                                        + (step as f32 / 22.0) * std::f32::consts::PI;
+                                    let a1 = std::f32::consts::PI
+                                        + ((step + 1) as f32 / 22.0) * std::f32::consts::PI;
+                                    let p0 = origin
+                                        + egui::vec2(a0.cos() * r * 1.35, a0.sin() * r * 0.72);
+                                    let p1 = origin
+                                        + egui::vec2(a1.cos() * r * 1.35, a1.sin() * r * 0.72);
+                                    if rounded_contains_local(p0, panel)
+                                        && rounded_contains_local(p1, panel)
+                                    {
                                         painter.line_segment(
                                             [p0, p1],
-                                            egui::Stroke::new(1.6, scaled_alpha(bc, 0.45 + 0.45 * (1.0 - k))),
+                                            egui::Stroke::new(
+                                                1.6,
+                                                scaled_alpha(bc, 0.45 + 0.45 * (1.0 - k)),
+                                            ),
                                         );
                                     }
                                 }
@@ -156,7 +177,11 @@ impl CastApp {
                                 egui::pos2(visual.left() + 3.0, visual.top() + 4.0),
                                 egui::pos2(visual.right() - 3.0, visual.bottom() - 3.0),
                             );
-                            painter.rect_filled(panel, CornerRadius::same(6), Color32::from_rgb(6, 10, 20));
+                            painter.rect_filled(
+                                panel,
+                                CornerRadius::same(6),
+                                Color32::from_rgb(6, 10, 20),
+                            );
                             for layer in 0..5 {
                                 let k = layer as f32 / 4.0;
                                 let w = (panel.width() * (0.48 - k * 0.06)).max(8.0);
@@ -168,7 +193,10 @@ impl CastApp {
                                 painter.rect_filled(
                                     r,
                                     CornerRadius::same(4),
-                                    scaled_alpha(lerp_color(theme.secondary, theme.primary, k), 0.24 + 0.14 * k),
+                                    scaled_alpha(
+                                        lerp_color(theme.secondary, theme.primary, k),
+                                        0.24 + 0.14 * k,
+                                    ),
                                 );
                             }
                             painter.rect_filled(
@@ -216,12 +244,10 @@ impl CastApp {
                 }
             });
             ui.add_space(6.0);
-            let mut picked: Option<&'static str> = None;
-            let specs = ["Alt+V", "F8", "Alt+Space", "Ctrl+Alt+V", "Ctrl+Space"];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let total_w = ui.available_width();
-                let left_w = (total_w - 6.0) * 0.58;
+                let left_w = (total_w - 6.0) * 0.54;
                 let right_w = total_w - 6.0 - left_w;
                 ui.allocate_ui_with_layout(
                     Vec2::new(left_w, FIELD_H),
@@ -278,8 +304,8 @@ impl CastApp {
                     ui,
                     Vec2::new(right_w, FIELD_H),
                     8,
-                    "hotkey_cycle",
-                    false,
+                    "hotkey_capture",
+                    self.hotkey_capturing,
                     14,
                     false,
                     true,
@@ -294,52 +320,71 @@ impl CastApp {
                     IconKind::Keyboard,
                     Color32::from_gray(205),
                 );
-                hotkey_painter.text(
+                let display_hotkey = if self.hotkey_capturing {
+                    "Нажмите…".to_string()
+                } else {
+                    self.config.hotkey.clone()
+                };
+                let short_label: String = if display_hotkey.chars().count() > 15 {
+                    display_hotkey.chars().take(14).collect::<String>() + "…"
+                } else {
+                    display_hotkey.clone()
+                };
+                let text_clip = Rect::from_min_max(
+                    egui::pos2(hotkey_rect.left() + 23.0, hotkey_rect.top()),
+                    egui::pos2(hotkey_rect.right() - 3.0, hotkey_rect.bottom()),
+                );
+                hotkey_painter.with_clip_rect(text_clip).text(
                     egui::pos2(hotkey_rect.left() + 24.0, hotkey_rect.center().y),
                     Align2::LEFT_CENTER,
-                    self.config.hotkey.as_str(),
-                    FontId::proportional(11.5),
-                    C_TEXT,
+                    short_label,
+                    FontId::proportional(11.0),
+                    if self.hotkey_capturing {
+                        self.anim_primary
+                    } else {
+                        C_TEXT
+                    },
                 );
-                let hotkey_resp =
-                    hotkey_resp.on_hover_text("Нажмите, чтобы сменить горячую клавишу");
-                if hotkey_resp.clicked() {
-                    let current = specs
-                        .iter()
-                        .position(|spec| *spec == self.config.hotkey.as_str())
-                        .unwrap_or(0);
-                    picked = Some(specs[(current + 1) % specs.len()]);
+                if self.hotkey_capturing {
+                    let pulse = 0.5 + 0.5 * (ui.ctx().input(|i| i.time as f32) * 6.0).sin();
+                    hotkey_painter.rect_stroke(
+                        hotkey_rect.shrink(0.5),
+                        CornerRadius::same(8),
+                        Stroke::new(
+                            1.2,
+                            Color32::from_rgba_unmultiplied(
+                                self.anim_primary.r(),
+                                self.anim_primary.g(),
+                                self.anim_primary.b(),
+                                (120.0 + 110.0 * pulse) as u8,
+                            ),
+                        ),
+                        egui::epaint::StrokeKind::Inside,
+                    );
+                    ui.ctx().request_repaint();
+                }
+                let hint = if self.hotkey_capturing {
+                    "Зажмите нужные клавиши · Esc — отмена"
+                } else {
+                    "Нажмите, затем зажмите новое сочетание (Ctrl/Alt + клавиша или F1–F12)"
+                };
+                if hotkey_resp.on_hover_text(hint).clicked() {
+                    let next = !self.hotkey_capturing;
+                    self.set_hotkey_capturing(next, ui.ctx());
                 }
             });
-            if let Some(spec) = picked {
-                if spec != self.config.hotkey {
-                    if self
-                        .watcher
-                        .as_ref()
-                        .map(|watcher| watcher.is_current(spec))
-                        .unwrap_or(false)
-                    {
-                        self.config.hotkey = spec.to_string();
-                        self.hotkey_error.clear();
-                        *changed = true;
-                    } else {
-                        let result = match self.watcher.as_mut() {
-                            Some(watcher) => watcher.set(spec),
-                            None => Err("Горячая клавиша недоступна".to_string()),
-                        };
-                        match result {
-                            Ok(()) => {
-                                self.config.hotkey = spec.to_string();
-                                self.hotkey_error.clear();
-                                *changed = true;
-                            }
-                            Err(error) => {
-                                self.hotkey_error = error;
-                            }
-                        }
-                    }
-                }
+            if self.hotkey_capturing {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Зажмите сочетание · Esc — отмена")
+                            .size(10.0)
+                            .color(C_MUTE),
+                    )
+                    .truncate(),
+                );
             }
+            self.capture_hotkey_events(ui, changed);
             ui.add_space(6.0);
             let mode_index = match self.config.mode {
                 RecordMode::Toggle => 0,
@@ -368,6 +413,81 @@ impl CastApp {
                     *changed = true;
                 }
             }
+            advanced_section(ui, "system_adv_extra", 128.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let can_test = !matches!(self.status, Status::Recording | Status::Busy(_));
+                    let active_test = self.mic_tester.is_active();
+                    let label = if active_test { "Стоп" } else { "Тест" };
+                    if text_button_enabled(ui, label, "mic_test_btn", active_test || can_test)
+                        .clicked()
+                    {
+                        if active_test {
+                            self.mic_tester.stop();
+                        } else {
+                            self.mic_tester.start(&self.config.mic_device);
+                        }
+                    }
+                    let bar_w = (ui.available_width() - 8.0).max(40.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+                    let painter = ui.painter().clone();
+                    glass_rect(&painter, bar_rect, 8, Color32::from_white_alpha(14), 20);
+                    let lvl = self.mic_tester.level().clamp(0.0, 1.0);
+                    if lvl > 0.005 {
+                        let fill_w = (bar_rect.width() * lvl).max(4.0).min(bar_rect.width());
+                        let fill_rect = Rect::from_min_size(
+                            egui::pos2(bar_rect.left(), bar_rect.top()),
+                            Vec2::new(fill_w, bar_rect.height()),
+                        );
+                        painter.rect_filled(fill_rect, CornerRadius::same(8), self.anim_primary);
+                    }
+                    if active_test || lvl > 0.005 {
+                        ui.ctx().request_repaint();
+                    }
+                });
+                ui.add_space(6.0);
+                if toggle_row(
+                    ui,
+                    "Вернуть буфер",
+                    &mut self.config.restore_clipboard,
+                    "restore_clipboard_toggle",
+                ) {
+                    *changed = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    row_label_w(ui, "После вставки", LABEL_W);
+                    let suffix_idx = match self.config.paste_suffix {
+                        PasteSuffix::None => 0,
+                        PasteSuffix::Space => 1,
+                        PasteSuffix::Enter => 2,
+                    };
+                    if let Some(index) = text_segmented(
+                        ui,
+                        &["Ничего", "Пробел", "Enter"],
+                        suffix_idx,
+                        "paste_suffix_seg",
+                    ) {
+                        self.config.paste_suffix = match index {
+                            0 => PasteSuffix::None,
+                            1 => PasteSuffix::Space,
+                            _ => PasteSuffix::Enter,
+                        };
+                        *changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if toggle_row(
+                    ui,
+                    "Экономный фон",
+                    &mut self.config.eco_background,
+                    "eco_background_toggle",
+                ) {
+                    *changed = true;
+                }
+            });
             if !self.hotkey_error.is_empty() {
                 let hotkey_error = self.hotkey_error.clone();
                 ui.add_space(4.0);
@@ -459,4 +579,3 @@ fn short_name(name: &str) -> String {
 fn rounded_contains_local(p: egui::Pos2, rect: Rect) -> bool {
     p.x >= rect.left() && p.x <= rect.right() && p.y >= rect.top() && p.y <= rect.bottom()
 }
-

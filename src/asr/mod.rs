@@ -1,5 +1,6 @@
 pub mod lid;
 pub mod pause;
+pub mod postprocess;
 pub mod resample;
 pub mod tinyasr;
 

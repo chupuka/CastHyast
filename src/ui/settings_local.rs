@@ -1,9 +1,10 @@
+
 use super::error_pill::error_pill;
 use super::*;
-use egui::{Align2, FontId, RichText};
+use egui::RichText;
 
 impl CastApp {
-    pub(crate) fn draw_local_card(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
+    pub(crate) fn draw_local_card(&mut self, ui: &mut egui::Ui) {
         let status = self.asr_manager.status();
         let lid_status = self.asr_manager.lid_status();
         let failed = match &status {
@@ -36,16 +37,21 @@ impl CastApp {
                         crate::asr::ModelStatus::Failed(_) => "Ошибка загрузки".to_string(),
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(status_text).size(12.0).strong().color(C_TEXT))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(status_text).size(12.0).strong().color(C_TEXT),
+                        )
+                        .truncate(),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new("RU / EN · 31.9 МБ").size(10.0).color(C_MUTE))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new("RU / EN · 31.9 МБ").size(10.0).color(C_MUTE),
+                        )
+                        .truncate(),
                     );
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match &status {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| match &status {
                         crate::asr::ModelStatus::Ready => {
                             if icon_button(
                                 ui,
@@ -71,8 +77,8 @@ impl CastApp {
                                 self.asr_manager.start_download(config);
                             }
                         }
-                    }
-                });
+                    },
+                );
             });
             if let crate::asr::ModelStatus::Downloading { received, total } = &status {
                 ui.add_space(6.0);
@@ -126,7 +132,8 @@ impl CastApp {
                             "Детектор языка: загрузка...".to_string()
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(text).size(10.0).color(C_MUTE)).truncate(),
+                            egui::Label::new(RichText::new(text).size(10.0).color(C_MUTE))
+                                .truncate(),
                         );
                         ui.ctx().request_repaint();
                     }
@@ -140,7 +147,9 @@ impl CastApp {
                         ui.add_space(5.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Детектор языка: подготовка...").size(10.0).color(C_MUTE),
+                                RichText::new("Детектор языка: подготовка...")
+                                    .size(10.0)
+                                    .color(C_MUTE),
                             )
                             .truncate(),
                         );
@@ -164,63 +173,6 @@ impl CastApp {
             }
         });
 
-        ui.add_space(8.0);
-        let mode_index = match self.config.tinyasr_mode {
-            crate::config::TinyAsrMode::Batch => 0,
-            crate::config::TinyAsrMode::Stream => 1,
-        };
-        if let Some(index) = labeled_segment(ui, "Режим", &["Целиком", "Поток"], mode_index, "tinyasr_mode_segment") {
-            self.config.tinyasr_mode = if index == 0 {
-                crate::config::TinyAsrMode::Batch
-            } else {
-                crate::config::TinyAsrMode::Stream
-            };
-            *changed = true;
-        }
-        ui.add_space(6.0);
-        let lang_index = match self.config.tinyasr_lang {
-            crate::config::TinyAsrLang::Ru => 0,
-            crate::config::TinyAsrLang::En => 1,
-            crate::config::TinyAsrLang::Auto => 2,
-        };
-        if let Some(index) = labeled_segment(ui, "Язык", &["RU", "EN", "Авто"], lang_index, "tinyasr_lang_segment") {
-            self.config.tinyasr_lang = match index {
-                0 => crate::config::TinyAsrLang::Ru,
-                1 => crate::config::TinyAsrLang::En,
-                _ => crate::config::TinyAsrLang::Auto,
-            };
-            if self.config.tinyasr_lang == crate::config::TinyAsrLang::Auto {
-                self.asr_manager.ensure_lid_background(self.config.clone());
-            }
-            *changed = true;
-        }
-        ui.add_space(6.0);
-        let quality_index = match self.config.tinyasr_quality {
-            crate::config::TinyAsrQuality::Fast => 0,
-            crate::config::TinyAsrQuality::Accurate => 1,
-        };
-        if let Some(index) = labeled_segment(ui,
-            "Профиль",
-            &["Быстро", "Точнее"],
-            quality_index,
-            "tinyasr_quality_segment",
-        ) {
-            self.config.tinyasr_quality = if index == 0 {
-                crate::config::TinyAsrQuality::Fast
-            } else {
-                crate::config::TinyAsrQuality::Accurate
-            };
-            *changed = true;
-        }
-        ui.add_space(6.0);
-        if toggle_row(
-            ui,
-            "Авто-стоп по паузе",
-            &mut self.config.tinyasr_auto_stop,
-            "tinyasr_auto_stop",
-        ) {
-            *changed = true;
-        }
         if self.config.tinyasr_lang == crate::config::TinyAsrLang::Auto {
             self.asr_manager.ensure_lid_background(self.config.clone());
         }
@@ -228,26 +180,4 @@ impl CastApp {
             self.asr_manager.spawn_preload();
         }
     }
-}
-
-fn labeled_segment(
-    ui: &mut egui::Ui,
-    label: &str,
-    items: &[&str],
-    active: usize,
-    salt: &str,
-) -> Option<usize> {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (label_rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 24.0), Sense::hover());
-        ui.painter().text(
-            label_rect.left_center(),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(11.0),
-            C_MUTE,
-        );
-        text_segmented(ui, items, active, salt)
-    })
-    .inner
 }

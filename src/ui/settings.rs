@@ -58,8 +58,7 @@ impl CastApp {
             view_top + inner
         };
         if changed {
-            self.config.save();
-            self.saved_at = Some(Instant::now());
+            self.request_autosave();
         }
         content_bottom
     }

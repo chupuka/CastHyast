@@ -5,8 +5,12 @@ mod asr;
 mod audio;
 mod config;
 mod hotkey;
+mod hotkey_capture;
+mod mic_test;
 mod net;
 mod paste;
+mod retry;
+mod session;
 mod tray;
 mod ui;
 mod updater;
@@ -189,7 +193,10 @@ fn disable_dwm_window_frame(window: win32::Handle) {
             &corners as *const i32 as *const std::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        if ORIGINAL_WNDPROC.load(std::sync::atomic::Ordering::SeqCst).is_null() {
+        if ORIGINAL_WNDPROC
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .is_null()
+        {
             let replacement: win32::WndProc = card_wnd_proc;
             let previous = win32::SetWindowLongPtrW(window, -4, replacement as isize);
             if previous != 0 {

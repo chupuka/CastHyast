@@ -14,9 +14,8 @@ const SYSTEM_PROMPT: &str = "Отредактируй голосовой вво�
 const REQUEST_TIMEOUT_SECS: u64 = 120;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 
-static CLIENT_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(String, reqwest::Client)>>,
-> = std::sync::OnceLock::new();
+static CLIENT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, reqwest::Client)>>> =
+    std::sync::OnceLock::new();
 
 fn cached_client(key: &str) -> Option<reqwest::Client> {
     let slot = CLIENT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
@@ -94,7 +93,7 @@ pub async fn run(config: AppConfig, wav: Vec<u8>, events: mpsc::Sender<WorkerEve
                 let _ = events
                     .send(WorkerEvent::Stage("Редактирую...".to_string()))
                     .await;
-                let finished = refine(&client, &config, &raw)
+                let finished = refine_text(&config, &raw)
                     .await
                     .unwrap_or_else(|_| raw.clone());
                 let _ = events.send(WorkerEvent::Done(finished)).await;
@@ -145,10 +144,7 @@ fn build_client_direct(config: &AppConfig) -> Result<reqwest::Client, String> {
     build_client_inner(config, false)
 }
 
-fn build_client_inner(
-    config: &AppConfig,
-    use_proxy: bool,
-) -> Result<reqwest::Client, String> {
+fn build_client_inner(config: &AppConfig, use_proxy: bool) -> Result<reqwest::Client, String> {
     let proxy = if use_proxy {
         effective_proxy(config)?
     } else {
@@ -179,8 +175,15 @@ fn build_client_inner(
     Ok(client)
 }
 
-pub(crate) fn build_download_client(config: &AppConfig, use_proxy: bool) -> Result<reqwest::Client, String> {
-    let proxy = if use_proxy { effective_proxy(config).ok().flatten() } else { None };
+pub(crate) fn build_download_client(
+    config: &AppConfig,
+    use_proxy: bool,
+) -> Result<reqwest::Client, String> {
+    let proxy = if use_proxy {
+        effective_proxy(config).ok().flatten()
+    } else {
+        None
+    };
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .tcp_nodelay(true)
@@ -191,7 +194,9 @@ pub(crate) fn build_download_client(config: &AppConfig, use_proxy: bool) -> Resu
                 .map_err(|e| format!("Некорректный прокси: {}", error_chain(&e)))?,
         );
     }
-    builder.build().map_err(|e| format!("Не удалось создать HTTP-клиент: {}", error_chain(&e)))
+    builder
+        .build()
+        .map_err(|e| format!("Не удалось создать HTTP-клиент: {}", error_chain(&e)))
 }
 
 pub async fn fetch_exit_ip(config: &AppConfig) -> Result<String, String> {
@@ -225,11 +230,16 @@ async fn transcribe(
         .file_name("audio.wav")
         .mime_str("audio/wav")
         .map_err(|e| format!("Не удалось подготовить аудио: {}", error_chain(&e)))?;
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", config.whisper_model.clone())
-        .text("language", "ru")
         .text("response_format", "json");
+    if let Some(code) = config.cloud_lang.api_code() {
+        form = form.text("language", code);
+    }
+    let _ = events
+        .send(WorkerEvent::Stage("Распознаю...".to_string()))
+        .await;
     let response = client
         .post(endpoint(&config.whisper_base_url, "audio/transcriptions"))
         .bearer_auth(config.whisper_api_key.trim())
@@ -237,9 +247,6 @@ async fn transcribe(
         .send()
         .await
         .map_err(|e| format!("Запрос Whisper не выполнен: {}", error_chain(&e)))?;
-    let _ = events
-        .send(WorkerEvent::Stage("Распознаю...".to_string()))
-        .await;
     if !response.status().is_success() {
         let status = response.status();
         return Err(format!(
@@ -259,20 +266,20 @@ async fn transcribe(
         .to_string())
 }
 
-async fn refine(
-    client: &reqwest::Client,
-    config: &AppConfig,
-    text: &str,
-) -> Result<String, String> {
+pub(crate) async fn refine_text(config: &AppConfig, text: &str) -> Result<String, String> {
+    let client = build_client(config).or_else(|_| build_client_direct(config))?;
     let key = if config.llm_api_key.trim().is_empty() {
         config.whisper_api_key.trim()
     } else {
         config.llm_api_key.trim()
     };
+    if key.is_empty() {
+        return Err("Не задан API-ключ LLM".to_string());
+    }
     let body = serde_json::json!({
         "model": config.llm_model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt_for(config, text)},
             {"role": "user", "content": text}
         ],
         "temperature": 0.3
@@ -308,6 +315,61 @@ async fn refine(
         Err("Редактор вернул пустой текст".to_string())
     } else {
         Ok(content)
+    }
+}
+
+fn cyrillic_dominant(text: &str) -> bool {
+    let mut cyrillic = 0usize;
+    let mut letters = 0usize;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            letters += 1;
+            if matches!(ch, '\u{0400}'..='\u{04FF}') {
+                cyrillic += 1;
+            }
+        }
+    }
+    letters == 0 || cyrillic * 2 >= letters
+}
+
+fn system_prompt_for(config: &AppConfig, text: &str) -> String {
+    let ru = cyrillic_dominant(text);
+    let custom = config.llm_custom_prompt.trim();
+    if !custom.is_empty() {
+        if ru {
+            return format!("{custom}\nВерни только итоговый текст без пояснений. Сохраняй язык исходного текста.");
+        }
+        return format!("{custom}\nReturn only the final text without explanations. Keep the exact language of the input.");
+    }
+    match config.llm_preset.as_str() {
+        "punct" => {
+            if ru {
+                "Расставь знаки препинания и исправь очевидные опечатки транскрибации на русском языке, но не меняй слова, стиль и порядок фраз. Верни только итоговый текст без пояснений".to_string()
+            } else {
+                "Add punctuation and capitalization to this English dictated text without changing any words or phrasing. Return only the final text without explanations".to_string()
+            }
+        }
+        "business" => {
+            if ru {
+                "Отредактируй голосовой ввод на русском языке: убери слова-паразиты, расставь знаки препинания и сделай формулировки чёткими и деловыми, сохранив смысл и IT-термины. Верни только итоговый текст без пояснений".to_string()
+            } else {
+                "Edit this dictated English text: remove filler words, add punctuation, and make phrasing crisp and professional while preserving meaning and technical terms. Return only the final text without explanations".to_string()
+            }
+        }
+        "list" => {
+            if ru {
+                "Отредактируй голосовой ввод: расставь знаки препинания и убери слова-паразиты. Если в речи перечисляются пункты, шаги или задачи — оформи их маркированным списком, иначе оставь связным текстом. Сохраняй язык и термины исходника. Верни только итоговый текст без пояснений".to_string()
+            } else {
+                "Edit this dictated text: add punctuation and remove filler words. If the speech lists items, steps, or tasks, format them as a clean bullet list; otherwise keep a coherent paragraph. Preserve the input language and terms. Return only the final text without explanations".to_string()
+            }
+        }
+        _ => {
+            if ru {
+                SYSTEM_PROMPT.to_string()
+            } else {
+                "Edit the dictated text in English: add punctuation and capitalization and remove filler words, but strictly preserve the original wording, tone, slang, and technical terms. Return only the final text without explanations".to_string()
+            }
+        }
     }
 }
 

@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const MODEL_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz";
-pub const VAD_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
+pub const MODEL_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz";
+pub const VAD_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz";
 pub const FINAL_TIMEOUT_SECS: u64 = 45;
 
 pub fn model_dir() -> PathBuf {
@@ -38,12 +40,18 @@ pub fn model_present() -> bool {
 }
 
 fn non_empty(path: &PathBuf) -> bool {
-    std::fs::metadata(path).map(|meta| meta.is_file() && meta.len() > 0).unwrap_or(false)
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
 }
 
 fn warmup_models(models: &tinyasr::Models) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let options = tinyasr::Options { beam: 1, low_cpu: true, ..Default::default() };
+        let options = tinyasr::Options {
+            beam: 1,
+            low_cpu: true,
+            ..Default::default()
+        };
         let mut session = tinyasr::Session::new(models, &["ru"], options);
         let mut audio = vec![0.0f32; 19_200];
         for (i, sample) in audio.iter_mut().enumerate() {
@@ -97,7 +105,11 @@ pub struct DownloadProgress {
 impl DownloadProgress {
     fn new() -> Self {
         Self {
-            state: AtomicU8::new(if model_present() { STATE_READY } else { STATE_MISSING }),
+            state: AtomicU8::new(if model_present() {
+                STATE_READY
+            } else {
+                STATE_MISSING
+            }),
             received: AtomicU64::new(0),
             total: AtomicU64::new(0),
             error: Mutex::new(String::new()),
@@ -166,7 +178,12 @@ impl ModelManager {
                 }
             }
             STATE_FAILED => {
-                let message = self.progress.error.lock().map(|guard| guard.clone()).unwrap_or_default();
+                let message = self
+                    .progress
+                    .error
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
                 ModelStatus::Failed(message)
             }
             _ => ModelStatus::Missing,
@@ -186,7 +203,10 @@ impl ModelManager {
     }
 
     pub fn models_cached(&self) -> bool {
-        self.models.lock().map(|guard| guard.is_some()).unwrap_or(false)
+        self.models
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     pub fn start_download(self: &Arc<Self>, config: AppConfig) {
@@ -199,7 +219,9 @@ impl ModelManager {
         if let Ok(mut guard) = self.progress.error.lock() {
             guard.clear();
         }
-        self.progress.state.store(STATE_DOWNLOADING, Ordering::Relaxed);
+        self.progress
+            .state
+            .store(STATE_DOWNLOADING, Ordering::Relaxed);
         let progress = Arc::clone(&self.progress);
         let manager = Arc::clone(self);
         self.handle.spawn(async move {
@@ -259,7 +281,8 @@ impl ModelManager {
         if let Some(models) = cache.as_ref() {
             return Ok(Arc::clone(models));
         }
-        let model_gz = std::fs::read(model_path()).map_err(|e| format!("Локальная модель не читается: {e}"))?;
+        let model_gz = std::fs::read(model_path())
+            .map_err(|e| format!("Локальная модель не читается: {e}"))?;
         let vad_gz = std::fs::read(vad_path()).map_err(|e| format!("Файл VAD не читается: {e}"))?;
         let asr_bytes = decompress_gz(&model_gz)?;
         let vad_bytes = decompress_gz(&vad_gz)?;
@@ -267,14 +290,27 @@ impl ModelManager {
             return Err("Распакованные файлы модели пусты — скачайте модель заново".to_string());
         }
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tinyasr::Models::load(tinyasr::Files { asr: &asr_bytes, vad: &vad_bytes })
+            tinyasr::Models::load(tinyasr::Files {
+                asr: &asr_bytes,
+                vad: &vad_bytes,
+            })
         }));
         let loaded = match loaded {
             Ok(result) => result,
-            Err(payload) => return Err(format!("Сбой инициализации модели: {}", panic_text(payload))),
+            Err(payload) => {
+                return Err(format!(
+                    "Сбой инициализации модели: {}",
+                    panic_text(payload)
+                ))
+            }
         };
-        let mut models = loaded.map_err(|e| format!("Не удалось загрузить локальную модель: {e}"))?;
-        models.set_threads(4);
+        let mut models =
+            loaded.map_err(|e| format!("Не удалось загрузить локальную модель: {e}"))?;
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        models.set_threads(threads);
         warmup_models(&models);
         let models = Arc::new(models);
         *cache = Some(Arc::clone(&models));
@@ -294,7 +330,10 @@ pub(crate) fn decompress_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-async fn download_with_fallback(config: &AppConfig, progress: &Arc<DownloadProgress>) -> Result<(), String> {
+async fn download_with_fallback(
+    config: &AppConfig,
+    progress: &Arc<DownloadProgress>,
+) -> Result<(), String> {
     match api::build_download_client(config, true) {
         Ok(client) => match download_pair(&client, progress).await {
             Ok(()) => Ok(()),
@@ -313,7 +352,10 @@ async fn download_with_fallback(config: &AppConfig, progress: &Arc<DownloadProgr
     }
 }
 
-async fn download_pair(client: &reqwest::Client, progress: &Arc<DownloadProgress>) -> Result<(), String> {
+async fn download_pair(
+    client: &reqwest::Client,
+    progress: &Arc<DownloadProgress>,
+) -> Result<(), String> {
     progress.received.store(0, Ordering::Relaxed);
     progress.total.store(0, Ordering::Relaxed);
     download_one(client, MODEL_URL, &model_path(), progress).await?;
@@ -321,8 +363,17 @@ async fn download_pair(client: &reqwest::Client, progress: &Arc<DownloadProgress
     Ok(())
 }
 
-async fn download_one(client: &reqwest::Client, url: &str, final_path: &PathBuf, progress: &Arc<DownloadProgress>) -> Result<(), String> {
-    let mut response = client.get(url).send().await.map_err(|e| format!("Загрузка модели не удалась: {}", api::error_chain(&e)))?;
+async fn download_one(
+    client: &reqwest::Client,
+    url: &str,
+    final_path: &PathBuf,
+    progress: &Arc<DownloadProgress>,
+) -> Result<(), String> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Загрузка модели не удалась: {}", api::error_chain(&e)))?;
     if !response.status().is_success() {
         return Err(format!("Сервер модели вернул {}", response.status()));
     }
@@ -330,18 +381,27 @@ async fn download_one(client: &reqwest::Client, url: &str, final_path: &PathBuf,
         progress.total.fetch_add(total, Ordering::Relaxed);
     }
     if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку моделей: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку моделей: {e}"))?;
     }
     let part = part_path(final_path);
-    let mut file = std::fs::File::create(&part).map_err(|e| format!("Не удалось создать временный файл модели: {e}"))?;
-    while let Some(chunk) = response.chunk().await.map_err(|e| format!("Загрузка модели оборвалась: {}", api::error_chain(&e)))? {
+    let mut file = std::fs::File::create(&part)
+        .map_err(|e| format!("Не удалось создать временный файл модели: {e}"))?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Загрузка модели оборвалась: {}", api::error_chain(&e)))?
+    {
         if progress.cancel.load(Ordering::Relaxed) {
             drop(file);
             let _ = std::fs::remove_file(&part);
             return Err("Загрузка модели отменена".to_string());
         }
-        file.write_all(&chunk).map_err(|e| format!("Не удалось записать модель: {e}"))?;
-        progress.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        file.write_all(&chunk)
+            .map_err(|e| format!("Не удалось записать модель: {e}"))?;
+        progress
+            .received
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
     drop(file);
     if progress.cancel.load(Ordering::Relaxed) {
@@ -351,7 +411,8 @@ async fn download_one(client: &reqwest::Client, url: &str, final_path: &PathBuf,
     if final_path.exists() {
         let _ = std::fs::remove_file(final_path);
     }
-    std::fs::rename(&part, final_path).map_err(|e| format!("Не удалось завершить загрузку модели: {e}"))?;
+    std::fs::rename(&part, final_path)
+        .map_err(|e| format!("Не удалось завершить загрузку модели: {e}"))?;
     Ok(())
 }
 
@@ -424,8 +485,12 @@ pub fn spawn_stream(
     std::thread::spawn(move || {
         let fallback_events = events.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mode {
-            crate::config::TinyAsrMode::Batch => run_batch_pipeline(manager, rx, lang, beam, config, events),
-            crate::config::TinyAsrMode::Stream => run_stream_pipeline(manager, rx, lang, beam, config, events),
+            crate::config::TinyAsrMode::Batch => {
+                run_batch_pipeline(manager, rx, lang, beam, config, events)
+            }
+            crate::config::TinyAsrMode::Stream => {
+                run_stream_pipeline(manager, rx, lang, beam, config, events)
+            }
         }));
         if let Err(payload) = result {
             let _ = fallback_events
@@ -479,7 +544,10 @@ fn load_models_stage(manager: &ModelManager) -> Result<Arc<tinyasr::Models>, Str
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| manager.ensure_models())) {
         Ok(Ok(models)) => Ok(models),
         Ok(Err(error)) => Err(stage_error("Этап «Подготовка модели TinyASR»", error)),
-        Err(payload) => Err(stage_error("Этап «Подготовка модели TinyASR»", panic_text(payload))),
+        Err(payload) => Err(stage_error(
+            "Этап «Подготовка модели TinyASR»",
+            panic_text(payload),
+        )),
     }
 }
 
@@ -526,7 +594,10 @@ fn run_batch_pipeline(
             manager.record_rtf(audio_samples, started.elapsed());
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                Err(stage_error("Этап «Пакетное распознавание аудио»", "речь не распознана"))
+                Err(stage_error(
+                    "Этап «Пакетное распознавание аудио»",
+                    "речь не распознана",
+                ))
             } else {
                 Ok(trimmed.to_string())
             }
@@ -547,7 +618,10 @@ fn run_batch_pass(
     beam: usize,
 ) -> Result<String, String> {
     if audio.len() < 1600 {
-        return Err(stage_error("Этап «Пакетное распознавание аудио»", "запись короче 0.1 с"));
+        return Err(stage_error(
+            "Этап «Пакетное распознавание аудио»",
+            "запись короче 0.1 с",
+        ));
     }
     let (tx, rx) = mpsc::channel();
     let models = Arc::clone(models);
@@ -560,11 +634,17 @@ fn run_batch_pass(
             let _ = tx.send(result);
         });
     if spawned.is_err() {
-        return Err(stage_error("Этап «Пакетное распознавание аудио»", "не удалось запустить поток распознавания"));
+        return Err(stage_error(
+            "Этап «Пакетное распознавание аудио»",
+            "не удалось запустить поток распознавания",
+        ));
     }
     match rx.recv_timeout(Duration::from_secs(FINAL_TIMEOUT_SECS)) {
         Ok(Ok(text)) => Ok(text),
-        Ok(Err(payload)) => Err(stage_error("Этап «Пакетное распознавание аудио»", panic_text(payload))),
+        Ok(Err(payload)) => Err(stage_error(
+            "Этап «Пакетное распознавание аудио»",
+            panic_text(payload),
+        )),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(stage_error(
             "Этап «Пакетное распознавание аудио»",
             format!("превышен таймаут {FINAL_TIMEOUT_SECS} с"),
@@ -592,11 +672,18 @@ fn make_stream_session<'m>(
     beam: usize,
 ) -> Result<tinyasr::Session<'m>, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let options = tinyasr::Options { beam, low_cpu: true, ..Default::default() };
+        let options = tinyasr::Options {
+            beam,
+            low_cpu: true,
+            ..Default::default()
+        };
         tinyasr::Session::new(models, &[lang], options)
     }))
     .map_err(|payload| {
-        stage_error("Этап «Создание потоковой сессии TinyASR»", panic_text(payload))
+        stage_error(
+            "Этап «Создание потоковой сессии TinyASR»",
+            panic_text(payload),
+        )
     })
 }
 
@@ -739,13 +826,19 @@ fn run_stream_pipeline(
             Ok(text) => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
-                    Err(stage_error("Этап «Завершение потокового распознавания»", "речь не распознана"))
+                    Err(stage_error(
+                        "Этап «Завершение потокового распознавания»",
+                        "речь не распознана",
+                    ))
                 } else {
                     manager.record_rtf(total_samples, infer_time);
                     Ok(trimmed.to_string())
                 }
             }
-            Err(payload) => Err(stage_error("Этап «Завершение потокового распознавания»", panic_text(payload))),
+            Err(payload) => Err(stage_error(
+                "Этап «Завершение потокового распознавания»",
+                panic_text(payload),
+            )),
         };
         let event = match outcome {
             Ok(text) => WorkerEvent::Done(text),

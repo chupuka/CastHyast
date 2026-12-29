@@ -1,10 +1,8 @@
-use crate::api::WorkerEvent;
 mod buffer;
 
 use buffer::AudioBuffer;
-use crate::config::AppConfig;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
+use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -13,10 +11,6 @@ pub enum AudioCmd {
     Start {
         ack: mpsc::Sender<Result<(), String>>,
         device: String,
-    },
-    StopAndSend {
-        config: Box<AppConfig>,
-        events: tokio::sync::mpsc::Sender<WorkerEvent>,
     },
     StopTake {
         ack: mpsc::Sender<(Vec<i16>, u32)>,
@@ -27,29 +21,42 @@ pub enum AudioCmd {
 pub struct Recorder {
     tx: mpsc::Sender<AudioCmd>,
     level: Arc<AtomicU32>,
+    raw_rms: Arc<AtomicU32>,
+    stream_error: Arc<Mutex<Option<String>>>,
     start_ack: Option<mpsc::Receiver<Result<(), String>>>,
-    last_wav: Arc<Mutex<Option<Vec<u8>>>>,
     samples: Arc<AudioBuffer>,
     sample_rate: Arc<AtomicU32>,
 }
 
 impl Recorder {
-    pub fn new(handle: tokio::runtime::Handle) -> Self {
+    pub fn new() -> Self {
         let level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let raw_rms = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
         let thread_level = Arc::clone(&level);
-        let last_wav: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let thread_last_wav = Arc::clone(&last_wav);
+        let thread_rms = Arc::clone(&raw_rms);
+        let thread_error = Arc::clone(&stream_error);
         let samples: Arc<AudioBuffer> = Arc::new(AudioBuffer::new());
         let thread_samples = Arc::clone(&samples);
         let sample_rate = Arc::new(AtomicU32::new(16_000));
         let thread_rate = Arc::clone(&sample_rate);
-        std::thread::spawn(move || run_loop(rx, handle, thread_level, thread_last_wav, thread_samples, thread_rate));
+        std::thread::spawn(move || {
+            run_loop(
+                rx,
+                thread_level,
+                thread_rms,
+                thread_error,
+                thread_samples,
+                thread_rate,
+            )
+        });
         Self {
             tx,
             level,
+            raw_rms,
+            stream_error,
             start_ack: None,
-            last_wav,
             samples,
             sample_rate,
         }
@@ -82,20 +89,6 @@ impl Recorder {
         }
     }
 
-    pub fn stop(
-        &mut self,
-        config: AppConfig,
-        events: tokio::sync::mpsc::Sender<WorkerEvent>,
-    ) -> Result<(), String> {
-        self.start_ack = None;
-        self.tx
-            .send(AudioCmd::StopAndSend {
-                config: Box::new(config),
-                events,
-            })
-            .map_err(|_| "Аудиопоток недоступен".to_string())
-    }
-
     pub fn discard(&mut self) {
         self.start_ack = None;
         let _ = self.tx.send(AudioCmd::Cancel);
@@ -105,6 +98,10 @@ impl Recorder {
         self.samples.take_delta()
     }
 
+    pub fn with_delta<R>(&self, f: impl FnOnce(&[i16]) -> R) -> R {
+        self.samples.with_delta(f)
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed)
     }
@@ -112,45 +109,35 @@ impl Recorder {
     pub fn stop_take(&mut self) -> Result<(Vec<i16>, u32), String> {
         self.start_ack = None;
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.tx.send(AudioCmd::StopTake { ack: ack_tx }).map_err(|_| "Аудиопоток недоступен".to_string())?;
-        ack_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Аудиопоток недоступен".to_string())
-    }
-
-    pub fn take_last_wav(&self) -> Option<Vec<u8>> {
-        take_last_wav(&self.last_wav)
+        self.tx
+            .send(AudioCmd::StopTake { ack: ack_tx })
+            .map_err(|_| "Аудиопоток недоступен".to_string())?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Аудиопоток недоступен".to_string())
     }
 
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
-}
 
-fn store_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>, wav: Vec<u8>) {
-    match slot.lock() {
-        Ok(mut guard) => *guard = Some(wav),
-        Err(poisoned) => *poisoned.into_inner() = Some(wav),
+    pub fn raw_rms(&self) -> f32 {
+        f32::from_bits(self.raw_rms.load(Ordering::Relaxed))
     }
-}
 
-fn clear_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>) {
-    match slot.lock() {
-        Ok(mut guard) => *guard = None,
-        Err(poisoned) => *poisoned.into_inner() = None,
-    }
-}
-
-fn take_last_wav(slot: &Arc<Mutex<Option<Vec<u8>>>>) -> Option<Vec<u8>> {
-    match slot.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
+    pub fn take_stream_error(&self) -> Option<String> {
+        self.stream_error
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 }
 
 fn run_loop(
     rx: mpsc::Receiver<AudioCmd>,
-    handle: tokio::runtime::Handle,
     level: Arc<AtomicU32>,
-    last_wav: Arc<Mutex<Option<Vec<u8>>>>,
+    raw_rms: Arc<AtomicU32>,
+    stream_error: Arc<Mutex<Option<String>>>,
     samples: Arc<AudioBuffer>,
     sample_rate: Arc<AtomicU32>,
 ) {
@@ -158,13 +145,22 @@ fn run_loop(
     while let Ok(command) = rx.recv() {
         match command {
             AudioCmd::Start { ack, device } => {
-                clear_last_wav(&last_wav);
+                if let Ok(mut guard) = stream_error.lock() {
+                    *guard = None;
+                }
                 if stream.is_some() {
                     let _ = ack.send(Ok(()));
                     continue;
                 }
                 let mut rate = sample_rate.load(Ordering::Relaxed);
-                match start_stream(&samples, &level, &mut rate, &device) {
+                match start_stream(
+                    &samples,
+                    &level,
+                    &raw_rms,
+                    &stream_error,
+                    &mut rate,
+                    &device,
+                ) {
                     Ok(opened) => {
                         sample_rate.store(rate, Ordering::Relaxed);
                         stream = Some(opened);
@@ -172,28 +168,8 @@ fn run_loop(
                     }
                     Err(error) => {
                         level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        raw_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
                         let _ = ack.send(Err(error));
-                    }
-                }
-            }
-            AudioCmd::StopAndSend { config, events } => {
-                if let Some(active) = stream.take() {
-                    drop(active);
-                }
-                level.store(0.0f32.to_bits(), Ordering::Relaxed);
-                let raw = samples.take_all();
-                let config = *config;
-                match build_wav_blocking(&raw, sample_rate.load(Ordering::Relaxed)) {
-                    Ok(wav) => {
-                        store_last_wav(&last_wav, wav.clone());
-                        handle.spawn(async move {
-                            crate::api::run(config, wav, events).await;
-                        });
-                    }
-                    Err(error) => {
-                        handle.spawn(async move {
-                            let _ = events.send(WorkerEvent::Failed(error)).await;
-                        });
                     }
                 }
             }
@@ -202,15 +178,19 @@ fn run_loop(
                     drop(active);
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                raw_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
                 let raw = samples.take_all();
                 let _ = ack.send((raw, sample_rate.load(Ordering::Relaxed)));
             }
             AudioCmd::Cancel => {
-                clear_last_wav(&last_wav);
                 if let Some(active) = stream.take() {
                     drop(active);
                 }
                 level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                raw_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
+                if let Ok(mut guard) = stream_error.lock() {
+                    *guard = None;
+                }
                 samples.clear();
             }
         }
@@ -241,6 +221,8 @@ pub fn list_input_devices() -> Vec<String> {
 fn start_stream(
     samples: &Arc<AudioBuffer>,
     level: &Arc<AtomicU32>,
+    raw_rms: &Arc<AtomicU32>,
+    stream_error: &Arc<Mutex<Option<String>>>,
     sample_rate: &mut u32,
     device_name: &str,
 ) -> Result<Stream, String> {
@@ -261,55 +243,33 @@ fn start_stream(
     *sample_rate = supported.sample_rate();
     samples.clear();
     level.store(0.0f32.to_bits(), Ordering::Relaxed);
+    raw_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
     let channels = supported.channels() as usize;
     if channels == 0 {
         return Err("Некорректная конфигурация микрофона".to_string());
     }
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
+    macro_rules! open_fmt {
+        ($t:ty) => {
+            build::<$t>(
+                &device,
+                config.clone(),
+                channels,
+                samples,
+                level,
+                raw_rms,
+                stream_error,
+            )
+        };
+    }
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
-        SampleFormat::I16 => build::<i16>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
-        SampleFormat::U16 => build::<u16>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
-        SampleFormat::I32 => build::<i32>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
-        SampleFormat::U32 => build::<u32>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
-        SampleFormat::F64 => build::<f64>(
-            &device,
-            config,
-            channels,
-            Arc::clone(samples),
-            Arc::clone(level),
-        ),
+        SampleFormat::F32 => open_fmt!(f32),
+        SampleFormat::I16 => open_fmt!(i16),
+        SampleFormat::U16 => open_fmt!(u16),
+        SampleFormat::I32 => open_fmt!(i32),
+        SampleFormat::U32 => open_fmt!(u32),
+        SampleFormat::F64 => open_fmt!(f64),
         other => Err(format!("Неподдерживаемый формат микрофона: {other:?}")),
     }?;
     stream
@@ -322,14 +282,22 @@ fn build<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    samples: Arc<AudioBuffer>,
-    level: Arc<AtomicU32>,
+    samples: &Arc<AudioBuffer>,
+    level: &Arc<AtomicU32>,
+    raw_rms: &Arc<AtomicU32>,
+    stream_error: &Arc<Mutex<Option<String>>>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let mut mono: Vec<i16> = Vec::with_capacity(4096);
+    let callback_samples = Arc::clone(samples);
+    let callback_level = Arc::clone(level);
+    let callback_rms = Arc::clone(raw_rms);
+    let error_level = Arc::clone(level);
+    let error_rms = Arc::clone(raw_rms);
+    let error_slot = Arc::clone(stream_error);
     device
         .build_input_stream(
             config,
@@ -351,18 +319,41 @@ where
                     count += 1;
                     mono.push((value.clamp(-1.0, 1.0) * 32_767.0) as i16);
                 }
-                samples.push_mono(&mono);
+                callback_samples.push_mono(&mono);
                 if count > 0 {
                     let rms = (sum_sq / count as f32).sqrt().min(1.0);
+                    callback_rms.store(rms.to_bits(), Ordering::Relaxed);
                     let lvl = if rms < 0.008 && peak < 0.02 {
                         0.0
                     } else {
                         (rms * 14.0).sqrt().clamp(0.0, 1.0)
                     };
-                    level.store(lvl.to_bits(), Ordering::Relaxed);
+                    callback_level.store(lvl.to_bits(), Ordering::Relaxed);
                 }
             },
-            move |error| eprintln!("Ошибка аудиопотока: {error}"),
+            move |error| {
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
+                ) {
+                    return;
+                }
+                let message = match error.kind() {
+                    ErrorKind::DeviceNotAvailable => "Микрофон отключён или недоступен".to_string(),
+                    ErrorKind::DeviceBusy => "Микрофон занят другим приложением".to_string(),
+                    ErrorKind::PermissionDenied => {
+                        "Нет доступа к микрофону (проверьте разрешения Windows)".to_string()
+                    }
+                    ErrorKind::StreamInvalidated => "Параметры аудиопотока изменились".to_string(),
+                    ErrorKind::HostUnavailable => "Аудиослужба Windows недоступна".to_string(),
+                    _ => format!("Ошибка аудиопотока: {error}"),
+                };
+                if let Ok(mut guard) = error_slot.lock() {
+                    *guard = Some(message);
+                }
+                error_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                error_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
+            },
             None,
         )
         .map_err(|e| format!("Не удалось открыть микрофон: {e}"))

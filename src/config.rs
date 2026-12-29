@@ -126,6 +126,44 @@ fn d_theme() -> String {
 fn d_repo() -> String {
     "chupuka/CastHyast".to_string()
 }
+fn d_silence_ms() -> u32 {
+    1200
+}
+fn d_llm_preset() -> String {
+    "clean".to_string()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasteSuffix {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "space")]
+    Space,
+    #[serde(rename = "enter")]
+    Enter,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloudLang {
+    #[default]
+    #[serde(rename = "ru")]
+    Ru,
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+impl CloudLang {
+    pub fn api_code(self) -> Option<&'static str> {
+        match self {
+            Self::Ru => Some("ru"),
+            Self::En => Some("en"),
+            Self::Auto => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +216,28 @@ pub struct AppConfig {
     pub window_x: Option<f32>,
     #[serde(default)]
     pub window_y: Option<f32>,
+    #[serde(default)]
+    pub cloud_lang: CloudLang,
+    #[serde(default = "d_true")]
+    pub tinyasr_offline_only: bool,
+    #[serde(default = "d_silence_ms")]
+    pub auto_stop_silence_ms: u32,
+    #[serde(default = "d_true")]
+    pub smart_spacing: bool,
+    #[serde(default)]
+    pub voice_punctuation: bool,
+    #[serde(default)]
+    pub dictation_rules: String,
+    #[serde(default = "d_llm_preset")]
+    pub llm_preset: String,
+    #[serde(default)]
+    pub llm_custom_prompt: String,
+    #[serde(default)]
+    pub restore_clipboard: bool,
+    #[serde(default)]
+    pub paste_suffix: PasteSuffix,
+    #[serde(default = "d_true")]
+    pub eco_background: bool,
 }
 
 impl Default for AppConfig {
@@ -207,6 +267,17 @@ impl Default for AppConfig {
             mic_device: String::new(),
             window_x: None,
             window_y: None,
+            cloud_lang: CloudLang::Ru,
+            tinyasr_offline_only: true,
+            auto_stop_silence_ms: 1200,
+            smart_spacing: true,
+            voice_punctuation: false,
+            dictation_rules: String::new(),
+            llm_preset: d_llm_preset(),
+            llm_custom_prompt: String::new(),
+            restore_clipboard: false,
+            paste_suffix: PasteSuffix::None,
+            eco_background: true,
         }
     }
 }

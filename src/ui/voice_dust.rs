@@ -59,6 +59,8 @@ pub struct VoiceDust {
     last_frame: Option<Instant>,
     rng: u64,
     cache: GalleyCache,
+    mound_chars: Vec<char>,
+    particle_chars: Vec<char>,
 }
 
 impl Default for VoiceDust {
@@ -79,6 +81,19 @@ impl Default for VoiceDust {
             last_frame: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             cache: GalleyCache::default(),
+            mound_chars: ASCII_DENSE
+                .iter()
+                .chain(ASCII_MID.iter())
+                .chain(ASCII_LIGHT.iter())
+                .map(|b| *b as char)
+                .collect(),
+            particle_chars: ASCII_MID
+                .iter()
+                .chain(ASCII_DENSE.iter())
+                .map(|b| *b as char)
+                .chain((0..32).map(|i| pool_char(i * 7)))
+                .chain(b"z8k#x3m9q2v7w4n6b5t1s0y+".iter().map(|b| *b as char))
+                .collect(),
         }
     }
 }
@@ -177,24 +192,13 @@ impl VoiceDust {
             &painter,
             0,
             mound_font.clone(),
-            ASCII_DENSE
-                .iter()
-                .chain(ASCII_MID.iter())
-                .chain(ASCII_LIGHT.iter())
-                .map(|b| *b as char)
-                .collect::<Vec<char>>(),
+            self.mound_chars.iter().copied(),
         );
         self.cache.ensure_chars(
             &painter,
             1,
             glyph_font.clone(),
-            ASCII_MID
-                .iter()
-                .chain(ASCII_DENSE.iter())
-                .map(|b| *b as char)
-                .chain((0..32).map(|i| pool_char(i * 7)))
-                .chain(b"z8k#x3m9q2v7w4n6b5t1s0y+".iter().map(|b| *b as char))
-                .collect::<Vec<char>>(),
+            self.particle_chars.iter().copied(),
         );
         self.cache.ensure_chars(&painter, 2, letter_font.clone(), text.chars());
         self.cache.ensure_chars(&painter, 3, font.clone(), text.chars());

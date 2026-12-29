@@ -43,17 +43,33 @@ pub fn glass_input(
             let (rect, _) = ui.allocate_exact_size(Vec2::new(field_w, FIELD_H), Sense::hover());
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(75));
-            let paste_event_text = ui.ctx().input(|input| {
-                input.events.iter().find_map(|event| match event {
-                    egui::Event::Paste(text) => Some(text.clone()),
-                    _ => None,
-                })
-            });
+            let field_id = ui.make_persistent_id(salt);
+            let had_focus = ui.ctx().memory(|memory| memory.has_focus(field_id));
             let ctrl_v_pressed = ui.ctx().input(|input| {
                 (input.modifiers.command || (input.modifiers.ctrl && !input.modifiers.alt))
                     && input.key_pressed(egui::Key::V)
             });
-            let field_id = ui.make_persistent_id(salt);
+            let mut native_paste: Option<String> = None;
+            if had_focus {
+                let pasted: Vec<String> = ui.ctx().input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::Paste(text) if !text.is_empty() => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                if !pasted.is_empty() {
+                    ui.ctx().input_mut(|input| {
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Paste(_)));
+                    });
+                    native_paste = Some(pasted.concat());
+                }
+            }
             let inner = Rect::from_min_max(
                 egui::pos2(rect.left() + 10.0, rect.top() + 2.0),
                 egui::pos2(rect.right() - right_pad, rect.bottom() - 2.0),
@@ -84,24 +100,16 @@ pub fn glass_input(
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 response.request_focus();
             }
-            let secondary_clicked = response.secondary_clicked() || secondary_released;
-            let focused = response.has_focus() || response.clicked();
-            let want_clipboard = (focused || secondary_clicked)
-                && (ctrl_v_pressed
-                    || secondary_clicked
-                    || (paste_event_text.is_some() && !changed));
-            if want_clipboard {
-                if let Some(text) = crate::hotkey::get_trimmed() {
-                    *value = text;
-                    reset_text_state(ui.ctx(), response.id, value.chars().count());
-                    changed = true;
+            let secondary_paste = response.secondary_clicked() || secondary_released;
+            let mut paste_from_clipboard = false;
+            if let Some(raw) = native_paste {
+                let cleaned = crate::asr::postprocess::clean_single_line(&raw);
+                if !cleaned.is_empty() {
+                    changed |= insert_at_cursor(ui.ctx(), response.id, value, &cleaned);
+                    response.request_focus();
                 }
-            } else if focused && paste_event_text.is_some() && changed {
-                let trimmed = value.trim().to_string();
-                if trimmed != *value {
-                    *value = trimmed;
-                    reset_text_state(ui.ctx(), response.id, value.chars().count());
-                }
+            } else if (ctrl_v_pressed && (had_focus || response.has_focus())) || secondary_paste {
+                paste_from_clipboard = true;
             }
             let focus_t = ui.ctx().animate_bool_with_time(
                 ui.scope_id().with(salt).with("focus"),
@@ -164,19 +172,73 @@ pub fn glass_input(
                             **flag = !**flag;
                         }
                     } else {
-                        if let Some(text) = crate::hotkey::get_trimmed() {
-                            *value = text;
-                            reset_text_state(ui.ctx(), response.id, value.chars().count());
-                            changed = true;
-                        }
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-                        response.request_focus();
+                        paste_from_clipboard = true;
                     }
                 }
+            }
+            if paste_from_clipboard {
+                if let Some(text) = crate::hotkey::get_trimmed() {
+                    let cleaned = crate::asr::postprocess::clean_single_line(&text);
+                    if insert_at_cursor(ui.ctx(), response.id, value, &cleaned) {
+                        changed = true;
+                    }
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                response.request_focus();
             }
         },
     );
     changed
+}
+
+fn insert_at_cursor(
+    context: &egui::Context,
+    field_id: egui::Id,
+    value: &mut String,
+    insert: &str,
+) -> bool {
+    if insert.is_empty() {
+        return false;
+    }
+    let total_chars = value.chars().count();
+    let range = egui::widgets::text_edit::TextEditState::load(context, field_id)
+        .and_then(|state| state.cursor.char_range());
+    let (start, end) = match range {
+        Some(range) => {
+            let a = range
+                .primary
+                .index
+                .0
+                .min(range.secondary.index.0)
+                .min(total_chars);
+            let b = range
+                .primary
+                .index
+                .0
+                .max(range.secondary.index.0)
+                .min(total_chars)
+                .max(a);
+            (a, b)
+        }
+        None => (total_chars, total_chars),
+    };
+    let byte_start = value
+        .char_indices()
+        .nth(start)
+        .map(|(idx, _)| idx)
+        .unwrap_or(value.len());
+    let byte_end = value
+        .char_indices()
+        .nth(end)
+        .map(|(idx, _)| idx)
+        .unwrap_or(value.len());
+    let mut next = String::with_capacity(value.len() + insert.len());
+    next.push_str(&value[..byte_start]);
+    next.push_str(insert);
+    next.push_str(&value[byte_end..]);
+    *value = next;
+    reset_text_state(context, field_id, start + insert.chars().count());
+    true
 }
 
 pub fn reset_text_state(context: &egui::Context, id: egui::Id, char_count: usize) {

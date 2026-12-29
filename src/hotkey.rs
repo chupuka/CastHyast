@@ -1,8 +1,11 @@
 use crate::api;
+use crate::asr::postprocess;
+use crate::audio::build_wav_blocking;
 use crate::config::RecordMode;
+use crate::session::{InsertOutcome, RecordingSession, SessionEngine};
 use crate::ui::motion::{CARD_IMPULSE_PRESS, CARD_IMPULSE_RELEASE};
 use crate::ui::{CastApp, Status};
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::time::{Duration, Instant};
 
@@ -11,31 +14,19 @@ pub struct Watcher {
     current: HotKey,
 }
 
-pub fn parse_hotkey(spec: &str) -> HotKey {
-    match spec {
-        "Alt+Space" => HotKey::new(Some(Modifiers::ALT), Code::Space),
-        "Ctrl+Alt+V" => HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV),
-        "Ctrl+Space" => HotKey::new(Some(Modifiers::CONTROL), Code::Space),
-        "F8" => HotKey::new(None, Code::F8),
-        _ => HotKey::new(Some(Modifiers::ALT), Code::KeyV),
-    }
-}
-
 impl Watcher {
     pub fn new(spec: &str) -> Result<Self, String> {
         let manager =
             GlobalHotKeyManager::new().map_err(|e| format!("Горячая клавиша недоступна: {e}"))?;
-        let current = parse_hotkey(spec);
+        let current = crate::hotkey_capture::parse_checked(spec)?;
         manager
             .register(current)
             .map_err(|e| format!("Не удалось зарегистрировать {}: {e}", spec))?;
         Ok(Self { manager, current })
     }
-    pub fn is_current(&self, spec: &str) -> bool {
-        parse_hotkey(spec).id == self.current.id
-    }
+
     pub fn set(&mut self, spec: &str) -> Result<(), String> {
-        let next = parse_hotkey(spec);
+        let next = crate::hotkey_capture::parse_checked(spec)?;
         if next.id == self.current.id {
             return Ok(());
         }
@@ -55,226 +46,277 @@ impl Watcher {
             }
         }
     }
-    pub fn poll(&self) -> Option<HotKeyState> {
-        let mut state = None;
+
+    pub fn pause_registration(&self) {
+        let _ = self.manager.unregister(self.current);
+    }
+
+    pub fn resume_registration(&self) {
+        let _ = self.manager.register(self.current);
+    }
+
+    pub fn poll_all(&self) -> Vec<HotKeyState> {
+        let mut states = Vec::new();
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             if event.id == self.current.id {
-                state = Some(event.state);
+                states.push(event.state);
             }
         }
-        state
+        states
     }
 }
 
-pub use crate::paste::{capture_target_window, copy, get_trimmed, paste_only};
+pub use crate::paste::{capture_target_window, copy, get_trimmed};
 
 impl CastApp {
-    pub(crate) fn start_recording(&mut self) {
+    fn enter_recording_state(&mut self) {
+        self.status = Status::Recording;
+        self.started_at = Some(Instant::now());
+        self.done_at = None;
+        self.wave_vel = [0.0; 36];
+        self.wave_peaks = [0.0; 36];
+        self.shock_started_at = Some(Instant::now());
+        self.wave_shock_at = Some(Instant::now());
+        self.shimmer_started_at = None;
+        self.card_impulse.impulse(CARD_IMPULSE_PRESS);
+    }
+
+    pub(crate) fn start_recording(&mut self, context: &egui::Context) {
         if matches!(self.status, Status::Recording | Status::Busy(_)) {
             return;
         }
-        self.last_audio_wav = None;
+        if self.hotkey_capturing {
+            self.set_hotkey_capturing(false, context);
+        }
+        self.history_open = false;
+        if self.hidden {
+            self.show_window_no_activate(context);
+        }
+        if self.show_settings {
+            self.capture_expand_anchor(context);
+            self.show_settings = false;
+        }
+        let session = RecordingSession::from_config(&self.config);
         self.stream_text.clear();
         self.pause_tracker.reset();
         self.voice_dust.clear();
         self.local_busy_since = None;
+        self.cloud_abort = None;
+        self.paste_rx = None;
+        self.done_at = None;
+        self.last_pcm = None;
+        self.refine_stage = false;
+        self.events = None;
+        self.event_tx = None;
         capture_target_window();
-        if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
+        if session.engine != SessionEngine::Cloud {
             if !crate::asr::model_present() {
                 self.status = Status::Error(
                     "Модель TinyASR не установлена — скачайте её во вкладке Whisper".to_string(),
                 );
                 return;
             }
-            match self.recorder.start(&self.config.mic_device) {
-                Ok(()) => {
-                    if self.config.tinyasr_lang == crate::config::TinyAsrLang::Auto {
-                        self.asr_manager.ensure_lid_background(self.config.clone());
-                    }
-                    let (sender, receiver) = tokio::sync::mpsc::channel(32);
-                    self.events = Some(receiver);
-                    self.stream_handle =
-                        Some(crate::asr::spawn_stream(
-                            std::sync::Arc::clone(&self.asr_manager),
-                            self.config.tinyasr_mode,
-                            self.config.tinyasr_lang,
-                            self.config.tinyasr_quality,
-                            self.config.clone(),
-                            sender,
-                        ));
-                    self.status = Status::Recording;
-                    self.started_at = Some(Instant::now());
-                    self.done_at = None;
-                    self.notice.clear();
-                    self.wave_vel = [0.0; 36];
-                    self.wave_peaks = [0.0; 36];
-                    self.shock_started_at = Some(Instant::now());
-                    self.wave_shock_at = Some(Instant::now());
-                    self.shimmer_started_at = None;
-                    self.card_impulse.impulse(CARD_IMPULSE_PRESS);
-                }
-                Err(error) => {
-                    self.status = Status::Error(error);
-                }
-            }
+        }
+        if let Err(error) = self.recorder.start(&session.config.mic_device) {
+            self.status = Status::Error(error);
             return;
         }
-        match self.recorder.start(&self.config.mic_device) {
-            Ok(()) => {
-                self.status = Status::Recording;
-                self.started_at = Some(Instant::now());
-                self.done_at = None;
-                self.notice.clear();
-                self.wave_vel = [0.0; 36];
-                self.wave_peaks = [0.0; 36];
-                self.shock_started_at = Some(Instant::now());
-                self.wave_shock_at = Some(Instant::now());
-                self.shimmer_started_at = None;
-                self.card_impulse.impulse(CARD_IMPULSE_PRESS);
+        if session.engine != SessionEngine::Cloud {
+            if session.config.tinyasr_lang == crate::config::TinyAsrLang::Auto {
+                self.asr_manager
+                    .ensure_lid_background(session.config.clone());
             }
-            Err(error) => {
-                self.status = Status::Error(error);
-            }
+            let (sender, receiver) = tokio::sync::mpsc::channel(32);
+            self.events = Some(receiver);
+            self.event_tx = Some(sender.clone());
+            self.stream_handle = Some(crate::asr::spawn_stream(
+                std::sync::Arc::clone(&self.asr_manager),
+                session.config.tinyasr_mode,
+                session.config.tinyasr_lang,
+                session.config.tinyasr_quality,
+                session.config.clone(),
+                sender,
+            ));
         }
+        self.recording_session = Some(session);
+        self.enter_recording_state();
     }
 
     pub(crate) fn stop_recording(&mut self) {
         if !matches!(self.status, Status::Recording) {
             return;
         }
-        if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
-            self.started_at = None;
-            self.wave_shock_at = Some(Instant::now());
-            self.status = Status::Busy("Распознаю...".to_string());
-            self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
-            let taken = self.recorder.stop_take();
-            let handle = self.stream_handle.take();
-            match (taken, handle) {
-                (Ok(_), Some(handle)) => {
-                    let raw_tail = self.recorder.take_delta();
-                    let rate = self.recorder.sample_rate();
-                    self.local_busy_since = Some(Instant::now());
-                    handle.finish(&raw_tail, rate);
-                }
-                (_, handle_opt) => {
-                    if let Some(handle) = handle_opt {
-                        handle.cancel();
-                    }
-                    self.events = None;
-                    self.stream_text.clear();
-                    self.local_busy_since = None;
-                    self.status = Status::Error("Аудиопоток недоступен".to_string());
-                }
-            }
-            return;
-        }
+        let session = self
+            .recording_session
+            .clone()
+            .unwrap_or_else(|| RecordingSession::from_config(&self.config));
         self.started_at = None;
         self.wave_shock_at = Some(Instant::now());
-        self.status = Status::Busy("Распознаю...".to_string());
         self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
-        let (sender, receiver) = tokio::sync::mpsc::channel(16);
-        self.events = Some(receiver);
-        if self.recorder.stop(self.config.clone(), sender).is_err() {
-            self.events = None;
-            self.status = Status::Error("Аудиопоток недоступен".to_string());
+        self.status = Status::Busy("Распознаю...".to_string());
+        match self.recorder.stop_take() {
+            Ok((full_pcm, rate)) => {
+                if !full_pcm.is_empty() {
+                    self.last_pcm_cloud = session.engine == SessionEngine::Cloud;
+                    self.last_pcm = Some((full_pcm, rate));
+                }
+                match session.engine {
+                    SessionEngine::LocalBatch | SessionEngine::LocalStream => {
+                        let handle = self.stream_handle.take();
+                        match handle {
+                            Some(handle) => {
+                                let raw_tail = self.recorder.take_delta();
+                                self.local_busy_since = Some(Instant::now());
+                                handle.finish(&raw_tail, rate);
+                            }
+                            None => {
+                                self.events = None;
+                                self.event_tx = None;
+                                self.recording_session = None;
+                                self.local_busy_since = None;
+                                self.stream_text.clear();
+                                self.status =
+                                    Status::Error("Поток распознавания недоступен".to_string());
+                            }
+                        }
+                    }
+                    SessionEngine::Cloud => {
+                        if let Some(handle) = self.stream_handle.take() {
+                            handle.cancel();
+                        }
+                        match self.last_pcm.as_ref() {
+                            Some((pcm, pcm_rate)) => match build_wav_blocking(pcm, *pcm_rate) {
+                                Ok(wav) => self.spawn_cloud_wav(session.config.clone(), wav),
+                                Err(error) => {
+                                    self.events = None;
+                                    self.event_tx = None;
+                                    self.recording_session = None;
+                                    self.status = Status::Error(error);
+                                }
+                            },
+                            None => {
+                                self.events = None;
+                                self.event_tx = None;
+                                self.recording_session = None;
+                                self.status = Status::Error("Аудиопоток недоступен".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(handle) = self.stream_handle.take() {
+                    handle.cancel();
+                }
+                self.events = None;
+                self.event_tx = None;
+                self.recording_session = None;
+                self.local_busy_since = None;
+                self.stream_text.clear();
+                self.status = Status::Error(error);
+            }
         }
     }
 
     pub(crate) fn cancel_recording(&mut self) {
+        if let Some(abort) = self.cloud_abort.take() {
+            abort.abort();
+        }
         if let Some(handle) = self.stream_handle.take() {
             handle.cancel();
         }
+        self.recording_session = None;
+        self.refine_stage = false;
         self.stream_text.clear();
+        self.voice_dust.clear();
         self.pause_tracker.reset();
         self.events = None;
+        self.event_tx = None;
+        self.paste_rx = None;
         self.local_busy_since = None;
         self.recorder.discard();
         self.started_at = None;
+        self.done_at = None;
         self.status = Status::Idle;
     }
 
     pub(crate) fn poll_local_stream(&mut self) {
-        if self.config.asr_mode != crate::config::AsrMode::LocalTinyAsr
+        let local_session = self
+            .recording_session
+            .as_ref()
+            .is_some_and(|session| session.engine != SessionEngine::Cloud);
+        if !local_session
             || !matches!(self.status, Status::Recording)
             || self.stream_handle.is_none()
         {
             return;
         }
-        let due = self.stream_handle.as_ref().map(|handle| handle.due()).unwrap_or(false);
+        let due = self
+            .stream_handle
+            .as_ref()
+            .map(|handle| handle.due())
+            .unwrap_or(false);
         if !due {
             return;
         }
         let rate = self.recorder.sample_rate();
-        let raw_new = self.recorder.take_delta();
-        if raw_new.is_empty() {
-            return;
-        }
-        if let Some(handle) = self.stream_handle.as_mut() {
-            handle.offer_raw(&raw_new, rate);
-        }
-        if self.config.tinyasr_auto_stop {
-            let rms = crate::asr::pause::rms_i16(&raw_new);
-            let dur_secs = raw_new.len() as f32 / rate.max(1) as f32;
-            if self.pause_tracker.feed(rms, dur_secs) {
-                self.stop_recording();
+        let offered = self.recorder.with_delta(|raw_new| {
+            if raw_new.is_empty() {
+                return false;
             }
+            if let Some(handle) = self.stream_handle.as_mut() {
+                handle.offer_raw(raw_new, rate);
+            }
+            true
+        });
+        if !offered {
+            return;
         }
     }
 
-    pub(crate) fn poll_hotkey(&mut self) {
-        let Some(state) = self.watcher.as_ref().and_then(|watcher| watcher.poll()) else {
+    pub(crate) fn poll_hotkey(&mut self, context: &egui::Context) {
+        if self.hotkey_capturing {
             return;
+        }
+        let states = match self.watcher.as_ref() {
+            Some(watcher) => watcher.poll_all(),
+            None => return,
         };
-        match self.config.mode {
-            RecordMode::Toggle => {
-                if state == HotKeyState::Pressed {
-                    if matches!(self.status, Status::Recording) {
-                        self.stop_recording();
-                    } else {
-                        self.start_recording();
+        for state in states {
+            match self.config.mode {
+                RecordMode::Toggle => {
+                    if state == HotKeyState::Pressed {
+                        if matches!(self.status, Status::Recording) {
+                            self.stop_recording();
+                        } else {
+                            self.start_recording(context);
+                        }
                     }
                 }
+                RecordMode::PushToTalk => match state {
+                    HotKeyState::Pressed => self.start_recording(context),
+                    HotKeyState::Released => self.stop_recording(),
+                },
             }
-            RecordMode::PushToTalk => match state {
-                HotKeyState::Pressed => self.start_recording(),
-                HotKeyState::Released => self.stop_recording(),
-            },
         }
-    }
-
-    pub(crate) fn sync_last_audio(&mut self) {
-        if let Some(wav) = self.recorder.take_last_wav() {
-            self.last_audio_wav = Some(wav);
-        }
-    }
-
-    pub(crate) fn retry_last_audio(&mut self) {
-        if matches!(self.status, Status::Recording | Status::Busy(_)) {
-            return;
-        }
-        let Some(wav) = self.last_audio_wav.clone() else {
-            return;
-        };
-        let (sender, receiver) = tokio::sync::mpsc::channel(16);
-        self.events = Some(receiver);
-        self.status = Status::Busy("Распознаю...".to_string());
-        self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
-        let config = self.config.clone();
-        self.runtime.spawn(async move {
-            crate::api::run(config, wav, sender).await;
-        });
     }
 
     pub(crate) fn poll_events(&mut self) {
         if let Some(started) = self.local_busy_since {
             let limit = Duration::from_secs(crate::asr::tinyasr::FINAL_TIMEOUT_SECS + 5);
             if started.elapsed() >= limit {
+                if let Some(abort) = self.cloud_abort.take() {
+                    abort.abort();
+                }
                 self.local_busy_since = None;
                 self.stream_handle = None;
                 self.events = None;
+                self.event_tx = None;
+                self.recording_session = None;
+                self.refine_stage = false;
                 self.stream_text.clear();
                 self.status = Status::Error(
-                    "Этап «Ожидание результата TinyASR»: превышен общий таймаут (50 с)".to_string(),
+                    "Этап «Ожидание результата»: превышен общий таймаут (50 с)".to_string(),
                 );
                 return;
             }
@@ -282,7 +324,6 @@ impl CastApp {
         let Some(mut receiver) = self.events.take() else {
             return;
         };
-        self.sync_last_audio();
         let mut active = true;
         loop {
             let event = match receiver.try_recv() {
@@ -291,12 +332,16 @@ impl CastApp {
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     self.local_busy_since = None;
                     self.stream_text.clear();
+                    self.refine_stage = false;
                     if matches!(self.status, Status::Recording | Status::Busy(_)) {
                         self.recorder.discard();
                         self.stream_handle = None;
+                        self.recording_session = None;
+                        self.event_tx = None;
                         self.started_at = None;
                         self.status = Status::Error(
-                            "Поток распознавания завершился неожиданно — попробуйте ещё раз".to_string(),
+                            "Поток распознавания завершился неожиданно — попробуйте ещё раз"
+                                .to_string(),
                         );
                     }
                     active = false;
@@ -305,44 +350,122 @@ impl CastApp {
             };
             match event {
                 api::WorkerEvent::Stage(stage) => {
-                    self.status = Status::Busy(stage);
+                    if matches!(self.status, Status::Busy(_)) {
+                        self.status = Status::Busy(stage);
+                    }
                 }
                 api::WorkerEvent::Partial(text) => {
-                    self.stream_text = text;
+                    let cfg = self
+                        .recording_session
+                        .as_ref()
+                        .map(|session| &session.config)
+                        .unwrap_or(&self.config);
+                    self.stream_text = postprocess::process_text(
+                        &text,
+                        cfg.smart_spacing,
+                        cfg.voice_punctuation,
+                        &cfg.dictation_rules,
+                    );
                 }
                 api::WorkerEvent::Done(text) => {
+                    let session_cfg = self
+                        .recording_session
+                        .as_ref()
+                        .map(|session| session.config.clone())
+                        .unwrap_or_else(|| self.config.clone());
+                    let is_local = self
+                        .recording_session
+                        .as_ref()
+                        .is_some_and(|session| session.engine != SessionEngine::Cloud);
+                    let cleaned = postprocess::process_text(
+                        &text,
+                        session_cfg.smart_spacing,
+                        session_cfg.voice_punctuation,
+                        &session_cfg.dictation_rules,
+                    );
+                    if is_local
+                        && !self.refine_stage
+                        && session_cfg.llm_enabled
+                        && !session_cfg.tinyasr_offline_only
+                        && !cleaned.is_empty()
+                    {
+                        if let Some(tx) = self.event_tx.clone() {
+                            self.refine_stage = true;
+                            let refine_cfg = session_cfg.clone();
+                            self.runtime.spawn(async move {
+                                let finished = crate::api::refine_text(&refine_cfg, &cleaned)
+                                    .await
+                                    .unwrap_or_else(|_| cleaned.clone());
+                                let _ = tx.send(api::WorkerEvent::Done(finished)).await;
+                            });
+                            self.status = Status::Busy("Редактирую...".to_string());
+                            self.local_busy_since = Some(Instant::now());
+                            self.stream_text.clear();
+                            break;
+                        }
+                    }
+                    self.refine_stage = false;
+                    let session = self.recording_session.take();
+                    let auto_insert = session
+                        .as_ref()
+                        .map(|item| item.auto_insert)
+                        .unwrap_or(self.config.auto_insert);
                     self.local_busy_since = None;
+                    self.stream_handle = None;
                     self.stream_text.clear();
-                    self.last_recognized_text = text.clone();
+                    self.cloud_abort = None;
+                    self.event_tx = None;
+                    self.last_recognized_text = cleaned.clone();
+                    self.push_history_item(&cleaned);
+                    let want_paste = auto_insert && !self.show_settings;
+                    let restore_clip = session_cfg.restore_clipboard;
+                    let paste_suffix = session_cfg.paste_suffix;
+                    let prev_clipboard = if want_paste && restore_clip {
+                        crate::paste::clipboard_text()
+                    } else {
+                        None
+                    };
                     active = false;
-                    match crate::hotkey::copy(&text) {
+                    match crate::hotkey::copy(&cleaned) {
                         Ok(()) => {
-                            self.last_audio_wav = None;
                             self.status = Status::Done;
                             self.done_at = Some(Instant::now());
                             self.shimmer_started_at = Some(Instant::now());
                             self.card_impulse.impulse(CARD_IMPULSE_RELEASE);
-                            let auto_insert = self.config.auto_insert && !self.show_settings;
-                            if auto_insert {
-                                let paste_text = text.clone();
+                            if auto_insert && self.show_settings {
+                                self.insert_outcome = InsertOutcome::CopyOnlySettings;
+                            } else if auto_insert {
+                                self.insert_outcome = InsertOutcome::Copied;
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.paste_rx = Some(rx);
                                 std::thread::spawn(move || {
-                                    let _ = crate::hotkey::paste_only(&paste_text);
+                                    let result = crate::paste::paste_with_behavior(
+                                        &cleaned,
+                                        paste_suffix,
+                                        restore_clip,
+                                        prev_clipboard,
+                                    );
+                                    let _ = tx.send(result);
                                 });
+                            } else {
+                                self.insert_outcome = InsertOutcome::Copied;
                             }
-                            self.notice = "Скопировано в буфер обмена".to_string();
                         }
                         Err(error) => {
-                            self.status = Status::Error(error.clone());
-                            self.notice = error;
+                            self.status = Status::Error(error);
                             self.done_at = None;
                         }
                     }
                     break;
                 }
                 api::WorkerEvent::Failed(error) => {
+                    self.refine_stage = false;
                     self.local_busy_since = None;
                     self.stream_text.clear();
-                    self.sync_last_audio();
+                    self.cloud_abort = None;
+                    self.event_tx = None;
+                    self.stream_handle = None;
+                    self.recording_session = None;
                     self.status = Status::Error(error);
                     active = false;
                     break;
@@ -351,6 +474,8 @@ impl CastApp {
         }
         if active {
             self.events = Some(receiver);
+        } else {
+            self.event_tx = None;
         }
     }
 }

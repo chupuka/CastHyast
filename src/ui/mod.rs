@@ -1,14 +1,17 @@
+
 pub mod anim;
 pub mod backgrounds;
 pub mod dust_reveal;
 pub mod effects;
-pub mod gpu_bg;
 pub mod error_pill;
+pub mod gpu_bg;
 pub mod header;
+pub mod history;
 pub mod icons;
 pub mod input;
 pub mod motion;
 pub mod settings;
+pub mod settings_extra;
 pub mod settings_llm;
 pub mod settings_local;
 pub mod settings_network;
@@ -16,8 +19,9 @@ pub mod settings_system;
 pub mod settings_updates;
 pub mod settings_whisper;
 pub mod spring;
-pub mod stream_text;
+pub mod stage_fx;
 pub mod state;
+pub mod stream_text;
 pub mod theme;
 pub mod voice_dust;
 pub mod wave;
@@ -152,7 +156,6 @@ impl CastApp {
         if hash != self.status_hash {
             self.status_hash = hash;
             let now = Instant::now();
-            self.status_fade_at = Some(now);
             match &self.status {
                 Status::Recording => self.card_impulse.impulse(-12.0),
                 Status::Done => {
@@ -163,20 +166,12 @@ impl CastApp {
                 _ => {}
             }
         }
-        let fade_progress = self
-            .status_fade_at
-            .map(|at| (at.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0))
-            .unwrap_or(1.0);
-        let fade_factor = fade_progress * fade_progress * (3.0 - 2.0 * fade_progress);
-        self.draw_header(ui, fade_factor);
+        self.draw_header(ui);
         ui.add_space(6.0);
-        if self.voice_dust_active() {
-            self.draw_voice_dust_stage(ui, card_rect);
-        } else {
-            self.draw_wave(ui, card_rect);
-        }
+        self.draw_stage_area(ui, card_rect);
         self.draw_error_plaquette(ui);
         self.draw_copied_badge(ui);
+        self.draw_history_panel(ui);
         if self.update_version.is_some() {
             ui.add_space(8.0);
             let downloading = self.update_downloading;
@@ -255,48 +250,28 @@ impl CastApp {
         }
         self.card_impulse.target = 0.0;
         self.card_impulse.step(dt, 210.0, 18.0);
-        let ctrl_v = context.input(|input| {
-            (input.modifiers.command || (input.modifiers.ctrl && !input.modifiers.alt))
-                && input.key_pressed(egui::Key::V)
-        });
-        if ctrl_v {
-            if let Some(focused) = context.memory(|memory| memory.focused()) {
-                if let Some(index) = self
-                    .field_ids
-                    .iter()
-                    .position(|slot| *slot == Some(focused))
-                {
-                    if let Some(text) = crate::hotkey::get_trimmed() {
-                        let field = match index {
-                            0 => &mut self.config.whisper_base_url,
-                            1 => &mut self.config.whisper_api_key,
-                            2 => &mut self.config.whisper_model,
-                            3 => &mut self.config.llm_base_url,
-                            4 => &mut self.config.llm_api_key,
-                            5 => &mut self.config.llm_model,
-                            6 => &mut self.config.proxy,
-                            7 => &mut self.config.github_repo,
-                            8 => &mut self.config.ssh.host,
-                            9 => &mut self.config.ssh.user,
-                            10 => &mut self.ssh_port_text,
-                            11 => &mut self.config.ssh.identity_file,
-                            _ => &mut self.local_port_text,
-                        };
-                        *field = text;
-                        let char_count = field.chars().count();
-                        reset_text_state(&context, focused, char_count);
-                        self.config.save();
-                        self.saved_at = Some(Instant::now());
-                    }
-                }
+        if self.hotkey_capturing {
+            if let Some(id) = context.memory(|memory| memory.focused()) {
+                context.memory_mut(|memory| memory.surrender_focus(id));
             }
         }
         if context.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if matches!(self.status, Status::Recording) {
-                self.cancel_recording();
-            } else if self.show_settings {
-                self.capture_expand_anchor(&context);
-                self.show_settings = false;
+            if self.hotkey_capturing {
+                self.set_hotkey_capturing(false, &context);
+            } else if self.history_open {
+                self.history_open = false;
+            } else {
+                let focused_field = context
+                    .memory(|memory| memory.focused())
+                    .filter(|id| self.field_ids.iter().any(|slot| *slot == Some(*id)));
+                if let Some(id) = focused_field {
+                    context.memory_mut(|memory| memory.surrender_focus(id));
+                } else if matches!(self.status, Status::Recording | Status::Busy(_)) {
+                    self.cancel_recording();
+                } else if self.show_settings {
+                    self.capture_expand_anchor(&context);
+                    self.show_settings = false;
+                }
             }
         }
         let settings_target = if self.show_settings { 1.0 } else { 0.0 };
@@ -332,15 +307,11 @@ impl CastApp {
             0.2,
         );
         let update_extra = update_extra_raw.max(0.0);
-        let error_target = if !self.show_settings && matches!(self.status, Status::Error(_)) {
-            if self.last_audio_wav.is_some() {
-                61.0
-            } else {
-                33.0
-            }
-        } else {
-            0.0
-        };
+        let error_target = error_pill::main_error_extra_target(
+            &context,
+            !self.show_settings && matches!(self.status, Status::Error(_)),
+            self.last_pcm.is_some(),
+        );
         let (error_extra_raw, error_active) = spring::spring_value(
             &context,
             egui::Id::unique("error_extra_spring"),
@@ -352,11 +323,7 @@ impl CastApp {
             0.2,
         );
         let error_extra = error_extra_raw.max(0.0);
-        let stream_target = if self.config.asr_mode == crate::config::AsrMode::LocalTinyAsr
-            && self.config.tinyasr_mode == crate::config::TinyAsrMode::Stream
-            && matches!(self.status, Status::Recording)
-            && !self.show_settings
-        {
+        let stream_target = if self.session_stream_active() || self.stage_hold_active() {
             54.0
         } else {
             0.0
@@ -372,6 +339,18 @@ impl CastApp {
             0.2,
         );
         let stream_extra = stream_extra_raw.max(0.0);
+        let (history_h_raw, history_active) = spring::spring_value(
+            &context,
+            egui::Id::unique("history_extra_spring"),
+            self.history_extra_target(),
+            dt,
+            210.0,
+            24.0,
+            0.05,
+            0.2,
+        );
+        let history_extra = history_h_raw.max(0.0);
+        self.history_panel_h = history_extra;
         let monitor_h = context
             .input(|input| input.viewport().monitor_size)
             .map(|size| size.y)
@@ -407,8 +386,9 @@ impl CastApp {
             + (tab_h - 81.0) * progress_clamped
             + update_extra * (1.0 - progress_clamped)
             + error_extra * (1.0 - progress_clamped)
-            + stream_extra * (1.0 - progress_clamped))
-        .max(81.0);
+            + stream_extra * (1.0 - progress_clamped)
+            + history_extra * (1.0 - progress_clamped))
+            .max(81.0);
         let card_size = Vec2::new(345.0, card_height);
         let size = card_size + Vec2::splat(CARD_MARGIN * 2.0);
         self.settings_morph_active = settings_active;
@@ -445,9 +425,10 @@ impl CastApp {
                 if let Some(window) = frame.winit_window() {
                     let scale = window.scale_factor() as f32;
                     if scale > 0.0 {
-                        let outer = window.outer_position().ok().map(|pos| {
-                            egui::pos2(pos.x as f32 / scale, pos.y as f32 / scale)
-                        });
+                        let outer = window
+                            .outer_position()
+                            .ok()
+                            .map(|pos| egui::pos2(pos.x as f32 / scale, pos.y as f32 / scale));
                         let outer_h = window.outer_size().height as f32 / scale;
                         if let Some(cur) = outer {
                             let new_y = if self.expand_up {
@@ -464,9 +445,8 @@ impl CastApp {
                                 self.last_polled_pos = Some(new_pos);
                             }
                         } else if let Some(expected) = self.expected_pos {
-                            context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                                expected,
-                            ));
+                            context
+                                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(expected));
                         }
                     }
                 }
@@ -481,6 +461,7 @@ impl CastApp {
             || stream_active
             || tab_active
             || theme_animating
+            || history_active
             || window_resizing;
         if animating {
             self.morph_quiet_until = Some(Instant::now() + Duration::from_millis(600));
@@ -500,11 +481,25 @@ impl CastApp {
             || self.error_shake_at.is_some()
             || self.wave_shock_at.is_some()
             || self.backgrounds.motion.edge_fx_active(Instant::now());
-        let hovered = context.input(|input| input.pointer.interact_pos().is_some());
-        if animating || physics_active || self.pos_dragging || matches!(self.status, Status::Recording) {
+        let hovered = context
+            .input(|input| input.pointer.latest_pos())
+            .is_some_and(|pos| ui.max_rect().contains(pos));
+        if animating
+            || physics_active
+            || self.pos_dragging
+            || self.history_open
+            || self.hotkey_capturing
+            || matches!(self.status, Status::Recording)
+        {
             context.request_repaint();
         } else {
-            let repaint_ms = if self.is_busy() || hovered { 16 } else { 33 };
+            let repaint_ms = if self.is_busy() || hovered {
+                16
+            } else if self.config.eco_background {
+                190
+            } else {
+                33
+            };
             context.request_repaint_after(Duration::from_millis(repaint_ms));
         }
         let viewport_rect = ui.max_rect();
@@ -605,10 +600,8 @@ impl CastApp {
                     let a = alphas[k].clamp(0.0, 255.0) as u8;
                     let vertex_color =
                         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a);
-                    mesh.vertices.push(egui::epaint::Vertex::untextured(
-                        pos,
-                        vertex_color,
-                    ));
+                    mesh.vertices
+                        .push(egui::epaint::Vertex::untextured(pos, vertex_color));
                 }
                 if i < segments {
                     let b0 = (i * 4) as u32;
@@ -653,7 +646,7 @@ impl eframe::App for CastApp {
                 self.hide_window(context);
             }
         }
-        self.poll_hotkey();
+        self.poll_hotkey(context);
         if let Some(Err(error)) = self.recorder.poll_start() {
             if matches!(self.status, Status::Recording) {
                 if let Some(handle) = self.stream_handle.take() {
@@ -661,12 +654,18 @@ impl eframe::App for CastApp {
                 }
                 self.stream_text.clear();
                 self.events = None;
+                self.event_tx = None;
+                self.recording_session = None;
+                self.refine_stage = false;
+                self.local_busy_since = None;
                 self.status = Status::Error(error);
                 self.started_at = None;
             }
         }
         self.poll_events();
         self.poll_local_stream();
+        self.poll_paste_result();
+        self.poll_session_health(context);
         self.poll_instance_show(context);
         self.poll_tray(context);
         self.poll_updates(context);
@@ -699,6 +698,9 @@ impl eframe::App for CastApp {
                     .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
+                if self.hidden {
+                    return;
+                }
                 self.draw_window(ui, frame);
             });
     }

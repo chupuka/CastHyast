@@ -1,7 +1,8 @@
 use super::error_pill::error_pill;
 use super::*;
-use egui::{FontId, RichText};
+use egui::FontId;
 use std::fmt::Write as _;
+use std::time::Instant;
 
 impl CastApp {
     pub(crate) fn is_busy(&self) -> bool {
@@ -14,7 +15,7 @@ impl CastApp {
             Status::Recording => "Слушаю...",
             Status::Busy(stage) => stage.as_str(),
             Status::Done => "Готово",
-            Status::Error(_) => "Готов к записи",
+            Status::Error(_) => "Ошибка",
         }
     }
 
@@ -54,7 +55,12 @@ impl CastApp {
                 painter.circle_filled(
                     rect.center(),
                     r,
-                    Color32::from_rgba_unmultiplied(rec_bright.r(), rec_bright.g(), rec_bright.b(), alpha),
+                    Color32::from_rgba_unmultiplied(
+                        rec_bright.r(),
+                        rec_bright.g(),
+                        rec_bright.b(),
+                        alpha,
+                    ),
                 );
             }
         }
@@ -83,7 +89,15 @@ impl CastApp {
             painter.circle_stroke(
                 rect.center(),
                 ring_radius,
-                Stroke::new(1.3, Color32::from_rgba_unmultiplied(rec_bright.r(), rec_bright.g(), rec_bright.b(), alpha)),
+                Stroke::new(
+                    1.3,
+                    Color32::from_rgba_unmultiplied(
+                        rec_bright.r(),
+                        rec_bright.g(),
+                        rec_bright.b(),
+                        alpha,
+                    ),
+                ),
             );
         }
         if busy_t > 0.01 {
@@ -117,8 +131,9 @@ impl CastApp {
             return;
         };
         let error = error.clone();
-        let can_retry = self.last_audio_wav.is_some();
+        let can_retry = self.last_pcm.is_some();
         let mut retry_clicked = false;
+        let mut other_clicked = false;
         ui.add_space(5.0);
         let _ = error_pill(ui, "main_error_pill", &error);
         if can_retry {
@@ -128,14 +143,25 @@ impl CastApp {
                 if text_button(ui, "Повторить", "error_retry_btn").clicked() {
                     retry_clicked = true;
                 }
+                if text_button(ui, "Другой движок", "error_other_engine_btn")
+                    .on_hover_text(
+                        "Распознать эту же запись другим способом: локально TinyASR или через API",
+                    )
+                    .clicked()
+                {
+                    other_clicked = true;
+                }
             });
         }
         if retry_clicked {
             self.retry_last_audio();
         }
+        if other_clicked {
+            self.retry_with_other_engine();
+        }
     }
 
-    pub(crate) fn draw_header(&mut self, ui: &mut egui::Ui, fade_factor: f32) {
+    pub(crate) fn draw_header(&mut self, ui: &mut egui::Ui) {
         let full_width = ui.available_width();
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(full_width, 26.0), Sense::hover());
         let buttons_width = BTN * 4.0 + 6.0 * 3.0;
@@ -158,18 +184,74 @@ impl CastApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 self.draw_dot(ui);
                 ui.add_space(2.0);
-                let title_color = scaled_alpha(Color32::from_rgb(240, 240, 245), fade_factor);
-                let title = self.title();
-                ui.add(
-                    egui::Label::new(RichText::new(title).size(14.0).strong().color(title_color))
-                        .truncate(),
-                );
-                if matches!(self.status, Status::Recording) {
-                    let elapsed = self.elapsed();
-                    ui.label(
-                        RichText::new(elapsed)
-                            .font(FontId::monospace(11.5))
-                            .color(scaled_alpha(Color32::from_gray(165), fade_factor)),
+                let title = self.title().to_string();
+                self.track_stage_title(&title);
+                let timer = if matches!(self.status, Status::Recording) {
+                    self.elapsed().to_string()
+                } else if matches!(self.status, Status::Busy(_)) {
+                    self.stage_fx
+                        .busy_since()
+                        .map(|at| {
+                            let secs = at.elapsed().as_secs();
+                            format!("{:02}:{:02}", secs / 60, secs % 60)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let timer_w = if timer.is_empty() { 0.0 } else { 42.0 };
+                let label_w = (ui.available_width() - timer_w - 4.0).max(20.0);
+                let (label_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(label_w, 20.0), Sense::hover());
+                let painter = ui
+                    .painter()
+                    .clone()
+                    .with_clip_rect(label_rect);
+                let font = FontId::proportional(14.0);
+                let now = Instant::now();
+                let (prev_text, cur_text, t) = self.stage_fx.title_slide(now);
+                if t < 1.0 {
+                    ui.ctx().request_repaint();
+                    if !prev_text.is_empty() {
+                        let ease = 1.0 - (1.0 - t).powi(3);
+                        let p_old = label_rect.left_center() + Vec2::new(0.0, -15.0 * ease);
+                        let a_old = ((1.0 - t) * 235.0) as u8;
+                        painter.text(
+                            p_old,
+                            egui::Align2::LEFT_CENTER,
+                            prev_text,
+                            font.clone(),
+                            Color32::from_rgba_unmultiplied(240, 240, 245, a_old),
+                        );
+                    }
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    let p_new = label_rect.left_center() + Vec2::new(0.0, 15.0 * (1.0 - ease));
+                    let a_new = (t * 255.0).clamp(0.0, 255.0) as u8;
+                    painter.text(
+                        p_new,
+                        egui::Align2::LEFT_CENTER,
+                        cur_text,
+                        font,
+                        Color32::from_rgba_unmultiplied(240, 240, 245, a_new),
+                    );
+                } else {
+                    painter.text(
+                        label_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        title,
+                        font,
+                        Color32::from_rgb(240, 240, 245),
+                    );
+                }
+                if !timer.is_empty() {
+                    let (t_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(timer_w, 20.0), Sense::hover());
+                    ui.painter().text(
+                        t_rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        timer,
+                        FontId::monospace(11.5),
+                        Color32::from_gray(165),
                     );
                 }
             },
@@ -219,6 +301,7 @@ impl CastApp {
                     self.capture_expand_anchor(ui.ctx());
                     self.show_settings = !self.show_settings;
                     if self.show_settings {
+                        self.history_open = false;
                         self.refresh_mics();
                     }
                 }
@@ -238,11 +321,11 @@ impl CastApp {
                         }
                     }
                     Status::Busy(_) => {
-                        let (_, rect) = glass_frame(
+                        let (response, rect) = glass_frame(
                             ui,
                             Vec2::new(BTN, BTN),
                             8,
-                            "record_btn",
+                            "busy_cancel_btn",
                             false,
                             12,
                             false,
@@ -259,13 +342,30 @@ impl CastApp {
                                 Color32::from_rgba_unmultiplied(160, 140, 255, alpha),
                             );
                         }
+                        if response.hovered() {
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(32, 24, 38, 225),
+                            );
+                            draw_icon(
+                                &painter,
+                                rect.shrink(5.0),
+                                IconKind::Close,
+                                Color32::from_rgb(255, 140, 155),
+                            );
+                        }
+                        if response.on_hover_text("Отменить распознавание").clicked()
+                        {
+                            self.cancel_recording();
+                        }
                     }
                     _ => {
                         if icon_button(ui, "record_btn", IconKind::Mic, false, C_ICON)
                             .on_hover_text("Запись")
                             .clicked()
                         {
-                            self.start_recording();
+                            self.start_recording(ui.ctx());
                         }
                     }
                 }

@@ -13,8 +13,8 @@ impl AudioBuffer {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Inner {
-                history: Vec::with_capacity(48_000 * 300),
-                delta: Vec::with_capacity(96_000),
+                history: Vec::with_capacity(48_000),
+                delta: Vec::with_capacity(8_192),
             }),
         }
     }
@@ -33,12 +33,21 @@ impl AudioBuffer {
     }
 
     pub fn take_delta(&self) -> Vec<i16> {
-        let mut out = Vec::with_capacity(96_000);
-        {
-            let mut guard = self.lock();
-            std::mem::swap(&mut guard.delta, &mut out);
-        }
-        out
+        let mut guard = self.lock();
+        std::mem::take(&mut guard.delta)
+    }
+
+    pub fn with_delta<R>(&self, f: impl FnOnce(&[i16]) -> R) -> R {
+        let mut guard = self.lock();
+        let delta = std::mem::take(&mut guard.delta);
+        let len = delta.len();
+        let mut spare = delta;
+        drop(guard);
+        let result = f(&spare[..len]);
+        let mut guard = self.lock();
+        spare.clear();
+        guard.delta = spare;
+        result
     }
 
     pub fn take_all(&self) -> Vec<i16> {
