@@ -2,6 +2,34 @@ use crate::ui::{CastApp, Status};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+type TrayEventReceivers = (
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<MenuEvent>>>,
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<TrayIconEvent>>>,
+);
+
+fn shared_tray_receivers() -> TrayEventReceivers {
+    static CELL: std::sync::OnceLock<TrayEventReceivers> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        let (menu_tx, menu_rx) = std::sync::mpsc::channel::<MenuEvent>();
+        let (icon_tx, icon_rx) = std::sync::mpsc::channel::<TrayIconEvent>();
+        let menu_handler: std::sync::Arc<dyn Fn(MenuEvent) + Send + Sync> =
+            std::sync::Arc::new(move |event| {
+                let _ = menu_tx.send(event);
+                crate::perf::wake_egui();
+            });
+        MenuEvent::set_event_handler(Some(menu_handler));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            let _ = icon_tx.send(event);
+            crate::perf::wake_egui();
+        }));
+        (
+            std::sync::Arc::new(std::sync::Mutex::new(menu_rx)),
+            std::sync::Arc::new(std::sync::Mutex::new(icon_rx)),
+        )
+    })
+    .clone()
+}
+
 pub enum TrayAction {
     Toggle,
     Settings,
@@ -11,10 +39,13 @@ pub enum TrayAction {
 pub struct Tray {
     icon: TrayIcon,
     base: image::RgbaImage,
+    menu_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<MenuEvent>>>,
+    icon_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<TrayIconEvent>>>,
 }
 
 impl Tray {
     pub fn new() -> Result<Self, String> {
+        let (menu_rx, icon_rx) = shared_tray_receivers();
         let menu = Menu::new();
         let err = |e: tray_icon::menu::Error| format!("Не удалось создать меню трея: {e}");
         for (id, label) in [
@@ -37,7 +68,12 @@ impl Tray {
             .with_icon(make_icon(&base, 0)?)
             .build()
             .map_err(|e| format!("Не удалось создать трей: {e}"))?;
-        Ok(Self { icon, base })
+        Ok(Self {
+            icon,
+            base,
+            menu_rx,
+            icon_rx,
+        })
     }
     pub fn set_category(&self, category: u8) {
         if let Ok(icon) = make_icon(&self.base, category) {
@@ -46,23 +82,29 @@ impl Tray {
     }
     pub fn poll(&self) -> Option<TrayAction> {
         let mut action = None;
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == "cast_toggle" {
-                action = Some(TrayAction::Toggle);
-            } else if event.id == "cast_settings" {
-                action = Some(TrayAction::Settings);
-            } else if event.id == "cast_quit" {
-                action = Some(TrayAction::Quit);
+        {
+            let menu_rx = self.menu_rx.lock().unwrap_or_else(|e| e.into_inner());
+            while let Ok(event) = menu_rx.try_recv() {
+                if event.id == "cast_toggle" {
+                    action = Some(TrayAction::Toggle);
+                } else if event.id == "cast_settings" {
+                    action = Some(TrayAction::Settings);
+                } else if event.id == "cast_quit" {
+                    action = Some(TrayAction::Quit);
+                }
             }
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                action = Some(TrayAction::Toggle);
+        {
+            let icon_rx = self.icon_rx.lock().unwrap_or_else(|e| e.into_inner());
+            while let Ok(event) = icon_rx.try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    action = Some(TrayAction::Toggle);
+                }
             }
         }
         action

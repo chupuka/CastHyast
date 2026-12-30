@@ -73,7 +73,9 @@ impl CastApp {
         );
         let glow_time = ui.ctx().input(|input| input.time) as f32;
         self.draw_border_glow(&painter, rect, glow_time);
-        self.backgrounds.motion.draw_specular(&painter, rect);
+        self.backgrounds
+            .motion
+            .draw_specular(&painter, rect, &mut self.contour_cache);
         self.backgrounds.motion.draw_ripple(&painter, rect, now);
     }
 
@@ -87,6 +89,8 @@ impl CastApp {
         let center_t = (time * 0.12).rem_euclid(1.0);
         let glow_rect = rect.shrink(0.5);
         let samples = 140usize;
+        let origin = glow_rect.min;
+        let points = self.contour_cache.points(glow_rect, 16.0, samples);
         for (width, alpha_factor) in [(4.0f32, 0.35f32), (2.0, 1.0)] {
             for index in 0..samples {
                 let t0 = index as f32 / samples as f32;
@@ -103,10 +107,7 @@ impl CastApp {
                     continue;
                 }
                 painter.line_segment(
-                    [
-                        rounded_rect_point(glow_rect, 16.0, t0),
-                        rounded_rect_point(glow_rect, 16.0, t1),
-                    ],
+                    [origin + points[index], origin + points[index + 1]],
                     Stroke::new(
                         width,
                         Color32::from_rgba_unmultiplied(rgb.0, rgb.1, rgb.2, alpha),
@@ -216,9 +217,9 @@ impl CastApp {
         }
         let has_history = !self.history.is_empty() && !self.show_settings;
         let visible = self.history_open || elapsed < if failed_insert { 2.4 } else { 1.75 };
-        let fade = ui
-            .ctx()
-            .animate_bool_with_time(egui::Id::unique("copied_badge_fade"), visible, 0.25);
+        let fade =
+            ui.ctx()
+                .animate_bool_with_time(egui::Id::unique("copied_badge_fade"), visible, 0.25);
         if fade <= 0.01 {
             return;
         }
@@ -328,10 +329,18 @@ impl CastApp {
                 Stroke::new(1.2, mark_color),
             );
         }
-        let main_right = if has_history { rect.right() - 16.0 } else { rect.right() };
+        let main_right = if has_history {
+            rect.right() - 16.0
+        } else {
+            rect.right()
+        };
         let main_rect = Rect::from_min_max(rect.min, egui::pos2(main_right, rect.bottom()));
         let response = ui
-            .interact(main_rect, ui.scope_id().with("copied_badge_click"), egui::Sense::click())
+            .interact(
+                main_rect,
+                ui.scope_id().with("copied_badge_click"),
+                egui::Sense::click(),
+            )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(hover_text);
         if response.clicked() && !self.last_recognized_text.is_empty() {
@@ -341,10 +350,8 @@ impl CastApp {
             self.card_impulse.impulse(8.0);
         }
         if has_history {
-            let chev_rect = Rect::from_min_max(
-                egui::pos2(rect.right() - 16.0, rect.top()),
-                rect.max,
-            );
+            let chev_rect =
+                Rect::from_min_max(egui::pos2(rect.right() - 16.0, rect.top()), rect.max);
             let chev_resp = ui
                 .interact(
                     chev_rect,

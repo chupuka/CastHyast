@@ -203,15 +203,12 @@ impl CastApp {
                 let label_w = (ui.available_width() - timer_w - 4.0).max(20.0);
                 let (label_rect, _) =
                     ui.allocate_exact_size(Vec2::new(label_w, 20.0), Sense::hover());
-                let painter = ui
-                    .painter()
-                    .clone()
-                    .with_clip_rect(label_rect);
+                let painter = ui.painter().clone().with_clip_rect(label_rect);
                 let font = FontId::proportional(14.0);
                 let now = Instant::now();
                 let (prev_text, cur_text, t) = self.stage_fx.title_slide(now);
                 if t < 1.0 {
-                    ui.ctx().request_repaint();
+                    crate::perf::request_anim(ui.ctx());
                     if !prev_text.is_empty() {
                         let ease = 1.0 - (1.0 - t).powi(3);
                         let p_old = label_rect.left_center() + Vec2::new(0.0, -15.0 * ease);

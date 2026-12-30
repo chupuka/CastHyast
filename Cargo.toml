@@ -1,6 +1,6 @@
 [package]
 name = "cast-hyast"
-version = "0.2.2"
+version = "0.2.3"
 license = "GPL-3.0-or-later"
 edition = "2021"
 
@@ -24,9 +24,10 @@ winresource = "0.1"
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "fat"
 codegen-units = 1
-strip = true
+panic = "abort"
+strip = "symbols"
 
 [profile.dev.package.tinyasr]
 opt-level = 3

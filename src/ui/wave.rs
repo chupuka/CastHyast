@@ -169,7 +169,8 @@ impl CastApp {
             let target = if recording {
                 let voice = level_now * (0.35 + 0.65 * bell);
                 let ripple = 0.10 * level_now * (time * 5.2 - u * 10.0).sin() * bell;
-                let floor = 0.04 + 0.04 * (0.5 + 0.5 * (time * 2.0 + index as f32 * 0.3).sin()) * bell;
+                let floor =
+                    0.04 + 0.04 * (0.5 + 0.5 * (time * 2.0 + index as f32 * 0.3).sin()) * bell;
                 (voice + ripple + floor).clamp(0.04, 1.0)
             } else if busy {
                 (0.12 + 0.55 * bell * (0.5 + 0.5 * (time * 6.0 - u * 9.0).sin())).clamp(0.05, 1.0)
@@ -186,8 +187,8 @@ impl CastApp {
             } else {
                 let stiffness = 110.0 + 80.0 * bell;
                 let damping = 2.0 * 0.52 * stiffness.sqrt();
-                let force = (target - self.wave_levels[index]) * stiffness
-                    - self.wave_vel[index] * damping;
+                let force =
+                    (target - self.wave_levels[index]) * stiffness - self.wave_vel[index] * damping;
                 self.wave_vel[index] += force * dt;
                 self.wave_levels[index] += self.wave_vel[index] * dt;
             }
@@ -275,11 +276,14 @@ impl CastApp {
                 .wrapping_mul(2_654_435_761)
                 .wrapping_add((i as u32).wrapping_mul(40_503));
             let col = ((hash >> 8) as usize) % cols;
-            let col_level = self.wave_levels[col].max(self.wave_peaks[col] * 0.8).clamp(0.0, 1.0);
+            let col_level = self.wave_levels[col]
+                .max(self.wave_peaks[col] * 0.8)
+                .clamp(0.0, 1.0);
             let origin_y = base_y - col_level * rows as f32 * step_y;
             let eased = 1.0 - (1.0 - age) * (1.0 - age);
             let y = origin_y + (top_limit - origin_y) * eased;
-            let x_base = rect.left() + pad_x + (col as f32 + 0.5) * step_x + (sc - 0.5) * step_x * 0.4;
+            let x_base =
+                rect.left() + pad_x + (col as f32 + 0.5) * step_x + (sc - 0.5) * step_x * 0.4;
             let x = x_base + (time * 1.7 + i as f32).sin() * (1.2 + age * 2.6);
             if y > base_y || y < top_limit {
                 continue;
@@ -320,8 +324,6 @@ impl CastApp {
                 ),
             );
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     pub(crate) fn wave_shock_boost(&self, x: f32, rect: Rect) -> f32 {

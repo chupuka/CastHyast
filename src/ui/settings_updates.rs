@@ -97,7 +97,7 @@ impl CastApp {
                         95,
                     ),
                 );
-                ui.ctx().request_repaint();
+                crate::perf::request_anim(ui.ctx());
             }
             let icon_center = egui::pos2(rect.left() + 16.0, rect.center().y);
             let time = ui.ctx().input(|input| input.time) as f32;
@@ -114,7 +114,7 @@ impl CastApp {
                     }
                     previous = Some(point);
                 }
-                ui.ctx().request_repaint();
+                crate::perf::request_anim(ui.ctx());
             } else {
                 draw_icon(
                     &painter,

@@ -81,7 +81,7 @@ pub fn glass_frame(
         fx.clone()
     });
     if !fx.press.settled(0.001, 0.02) || fx.ring_at.is_some() {
-        context.request_repaint();
+        crate::perf::request_anim(&context);
     }
     let press = fx.press.pos.clamp(-0.6, 1.0);
     let visual = rect.shrink(press * 1.5);
@@ -274,7 +274,7 @@ pub fn glass_toggle(ui: &mut egui::Ui, value: &mut bool, salt: &str) -> bool {
         (spring.pos, spring.settled(0.001, 0.02))
     });
     if !settled {
-        context.request_repaint();
+        crate::perf::request_anim(&context);
     }
     let t = t_raw.clamp(0.0, 1.0);
     let knob_t = t_raw.clamp(-0.08, 1.08);
@@ -332,7 +332,7 @@ pub fn segmented_control(ui: &mut egui::Ui, tab: &mut u8) {
         (spring.pos, spring.vel, spring.settled(0.01, 0.05))
     });
     if !settled {
-        ui.ctx().request_repaint();
+        crate::perf::request_anim(ui.ctx());
     }
     let painter = ui.painter().clone();
     glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);
@@ -395,7 +395,7 @@ pub fn text_segmented(
         (spring.pos, spring.vel, spring.settled(0.01, 0.05))
     });
     if !settled {
-        ui.ctx().request_repaint();
+        crate::perf::request_anim(ui.ctx());
     }
     let painter = ui.painter().clone();
     glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);
@@ -431,7 +431,11 @@ pub fn text_segmented(
             Vec2::new(seg_w, BTN),
         );
         if ui
-            .interact(seg, ui.scope_id().with(salt).with(("text_seg_hit", index)), Sense::click())
+            .interact(
+                seg,
+                ui.scope_id().with(salt).with(("text_seg_hit", index)),
+                Sense::click(),
+            )
             .clicked()
         {
             clicked = Some(index);
@@ -460,7 +464,7 @@ pub fn mini_segmented(
         (spring.pos, spring.vel, spring.settled(0.01, 0.05))
     });
     if !settled {
-        ui.ctx().request_repaint();
+        crate::perf::request_anim(ui.ctx());
     }
     let painter = ui.painter().clone();
     glass_rect(&painter, rect, 8, Color32::from_white_alpha(8), 14);

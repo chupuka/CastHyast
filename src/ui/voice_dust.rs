@@ -177,7 +177,7 @@ impl VoiceDust {
             .unwrap_or(1.0 / 60.0);
         self.last_frame = Some(now);
         let time = ui.ctx().input(|i| i.time) as f32;
-        ui.ctx().request_repaint();
+        crate::perf::request_anim(ui.ctx());
 
         let mut painter = ui.painter().clone();
         painter.set_clip_rect(rect);
@@ -200,13 +200,15 @@ impl VoiceDust {
             glyph_font.clone(),
             self.particle_chars.iter().copied(),
         );
-        self.cache.ensure_chars(&painter, 2, letter_font.clone(), text.chars());
-        self.cache.ensure_chars(&painter, 3, font.clone(), text.chars());
+        self.cache
+            .ensure_chars(&painter, 2, letter_font.clone(), text.chars());
+        self.cache
+            .ensure_chars(&painter, 3, font.clone(), text.chars());
         let line_h = 14.8f32;
         let max_rows = ((rect.height() - 35.0) / line_h).floor().clamp(1.0, 2.0);
         let text_bottom = (rect.top() + max_rows * line_h + 1.5).min(rect.bottom() - 6.0);
 
-        let words: Vec<String> = text.split_whitespace().map(|w| w.to_string()).collect();
+        let words: Vec<&str> = text.split_whitespace().collect();
         if words.is_empty() {
             self.words.clear();
             self.view_offset = 0.0;
@@ -214,64 +216,61 @@ impl VoiceDust {
             let mut prefix = 0usize;
             while prefix < words.len()
                 && prefix < self.words.len()
-                && self.words[prefix].text == words[prefix]
+                && self.words[prefix].text.as_str() == words[prefix]
             {
                 prefix += 1;
             }
-            let mut next_words = Vec::with_capacity(words.len());
+            let mut tail_words = Vec::with_capacity(words.len() - prefix);
             let mut fresh_bursts = 0usize;
             let mut saw_new = false;
-            for (i, word) in words.iter().enumerate() {
-                if i < prefix {
-                    let entry = &self.words[i];
-                    next_words.push(WordLife {
-                        text: entry.text.clone(),
-                        born: entry.born,
-                        spawned: entry.spawned,
-                        kind: entry.kind,
-                        tint: entry.tint,
-                        seed: entry.seed,
-                    });
+            for (i, word) in words.iter().enumerate().skip(prefix) {
+                let unchanged_old = i < self.words.len() && self.words[i].text.as_str() == *word;
+                let mut born = if unchanged_old {
+                    self.words[i].born
                 } else {
-                    let unchanged_old = i < self.words.len() && self.words[i].text == *word;
-                    let mut born = if unchanged_old { self.words[i].born } else { now };
-                    let mut spawned = unchanged_old && self.words[i].spawned;
-                    let kind = if unchanged_old {
-                        self.words[i].kind
+                    now
+                };
+                let mut spawned = unchanged_old && self.words[i].spawned;
+                let kind = if unchanged_old {
+                    self.words[i].kind
+                } else {
+                    let r = self.next_rand();
+                    RevealKind::pick(r)
+                };
+                let tint = if unchanged_old {
+                    self.words[i].tint
+                } else {
+                    self.next_rand()
+                };
+                let seed = if unchanged_old {
+                    self.words[i].seed
+                } else {
+                    let r = self.next_rand();
+                    (r * 4_000_000_000.0) as u32
+                };
+                if !spawned {
+                    saw_new = true;
+                    if fresh_bursts >= 6 {
+                        born = now - std::time::Duration::from_millis(280);
+                        spawned = true;
                     } else {
-                        let r = self.next_rand();
-                        RevealKind::pick(r)
-                    };
-                    let tint = if unchanged_old { self.words[i].tint } else { self.next_rand() };
-                    let seed = if unchanged_old {
-                        self.words[i].seed
-                    } else {
-                        let r = self.next_rand();
-                        (r * 4_000_000_000.0) as u32
-                    };
-                    if !spawned {
-                        saw_new = true;
-                        if fresh_bursts >= 6 {
-                            born = now - std::time::Duration::from_millis(280);
-                            spawned = true;
-                        } else {
-                            fresh_bursts += 1;
-                        }
+                        fresh_bursts += 1;
                     }
-                    next_words.push(WordLife {
-                        text: word.clone(),
-                        born,
-                        spawned,
-                        kind,
-                        tint,
-                        seed,
-                    });
                 }
+                tail_words.push(WordLife {
+                    text: (*word).to_string(),
+                    born,
+                    spawned,
+                    kind,
+                    tint,
+                    seed,
+                });
             }
             if saw_new {
                 self.last_word_at = Some(now);
             }
-            self.words = next_words;
+            self.words.truncate(prefix);
+            self.words.extend(tail_words);
         }
 
         let space_w = painter
@@ -284,7 +283,7 @@ impl VoiceDust {
         let mut cur_x = 0.0f32;
         let mut in_row = 0usize;
         for word in &words {
-            let galley = painter.layout_no_wrap(word.clone(), font.clone(), Color32::WHITE);
+            let galley = painter.layout_no_wrap((*word).to_string(), font.clone(), Color32::WHITE);
             let width = galley.size().x;
             if in_row > 0 && cur_x + width > rect.width() {
                 cur_row += 1;
@@ -294,7 +293,12 @@ impl VoiceDust {
             if in_row > 0 {
                 cur_x += space_w;
             }
-            placed.push(PlacedWord { row: cur_row, x: cur_x, width, galley });
+            placed.push(PlacedWord {
+                row: cur_row,
+                x: cur_x,
+                width,
+                galley,
+            });
             cur_x += width;
             in_row += 1;
         }
@@ -316,7 +320,9 @@ impl VoiceDust {
         let mound_target_x = if words.is_empty() {
             rect.center().x
         } else {
-            cursor_target.x.clamp(rect.left() + 20.0, rect.right() - 20.0)
+            cursor_target
+                .x
+                .clamp(rect.left() + 20.0, rect.right() - 20.0)
         };
         if !self.cursor_ready {
             self.cursor = cursor_target;
@@ -333,7 +339,14 @@ impl VoiceDust {
             .map(|at| (1.0 - (now - at).as_secs_f32() / 0.7).max(0.0))
             .unwrap_or(0.0);
         let env_target = (level * 2.4 + recent * 0.22).clamp(0.04, 1.0);
-        let env_k = 1.0 - (-dt * if env_target > self.envelope { 13.0 } else { 5.5 }).exp();
+        let env_k = 1.0
+            - (-dt
+                * if env_target > self.envelope {
+                    13.0
+                } else {
+                    5.5
+                })
+            .exp();
         self.envelope += (env_target - self.envelope) * env_k;
 
         self.draw_mound(&painter, &self.cache, rect, time, theme_id, c_a, c_b, eq);
@@ -427,10 +440,14 @@ impl VoiceDust {
                     cursor.y + (self.next_rand() - 0.5) * 7.0,
                 )
             } else {
-                egui::pos2(ox + (self.next_rand() - 0.5) * 12.0, oy - (8.0 + 18.0 * self.next_rand()))
+                egui::pos2(
+                    ox + (self.next_rand() - 0.5) * 12.0,
+                    oy - (8.0 + 18.0 * self.next_rand()),
+                )
             };
             if target_letter.is_some() {
-                target.x = (target.x + (self.next_rand() - 0.5) * 2.4).clamp(rect.left() + 2.0, rect.right() - 2.0);
+                target.x = (target.x + (self.next_rand() - 0.5) * 2.4)
+                    .clamp(rect.left() + 2.0, rect.right() - 2.0);
             }
             let to_word = feed_target.is_some() || speaking;
             let fr = self.next_rand();
@@ -502,7 +519,8 @@ impl VoiceDust {
             let drop = self.particles.len() - 290;
             self.particles.drain(..drop);
         }
-        self.particles.retain(|p| (now - p.birth).as_secs_f32() < p.life);
+        self.particles
+            .retain(|p| (now - p.birth).as_secs_f32() < p.life);
 
         let matrix_style = theme_id == "horizon";
         for p in &self.particles {
@@ -526,16 +544,19 @@ impl VoiceDust {
             if let Some(real_ch) = p.target_letter {
                 if is_letter_phase {
                     let col = lerp_color_alpha(c_a, text_rgb, 0.85, alpha);
-                    self.cache.draw_char(&painter, 2, real_ch, pos, col, PosAlign::Center);
+                    self.cache
+                        .draw_char(&painter, 2, real_ch, pos, col, PosAlign::Center);
                 } else {
                     let tick = (born_t * 34.0) as u32;
                     let ch = pool_char(hash2(p.seed, tick));
                     let col = lerp_color_alpha(c_a, eq, (t * 1.2).clamp(0.0, 1.0), alpha);
-                    self.cache.draw_char(&painter, 1, ch, pos, col, PosAlign::Center);
+                    self.cache
+                        .draw_char(&painter, 1, ch, pos, col, PosAlign::Center);
                 }
             } else if let Some(ch) = p.glyph {
                 let col = lerp_color_alpha(c_a, c_b, p.color_mix, alpha);
-                self.cache.draw_char(&painter, 1, ch, pos, col, PosAlign::Center);
+                self.cache
+                    .draw_char(&painter, 1, ch, pos, col, PosAlign::Center);
             } else if matrix_style {
                 let side = (p.size * 1.6).max(1.3);
                 let col = lerp_color_alpha(c_a, c_b, p.color_mix, alpha);
@@ -566,7 +587,13 @@ impl VoiceDust {
                 (entry.born, entry.kind, entry.tint, entry.seed)
             };
             let age = (now - born).as_secs_f32().max(0.0);
-            let start_col = if tint < 0.45 { c_a } else if tint < 0.8 { c_b } else { eq };
+            let start_col = if tint < 0.45 {
+                c_a
+            } else if tint < 0.8 {
+                c_b
+            } else {
+                eq
+            };
             draw_word_reveal(
                 &text_painter,
                 item.galley.clone(),
@@ -605,20 +632,29 @@ impl VoiceDust {
             let ox = (self.mound_x + (self.next_rand() - 0.5) * rect.width() * 0.36)
                 .clamp(rect.left() + 4.0, rect.right() - 4.0);
             let u_ox = ((ox - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let oy = rect.bottom() - self.mound_height(rect, u_ox, time) * (0.6 + 0.4 * self.next_rand());
+            let oy = rect.bottom()
+                - self.mound_height(rect, u_ox, time) * (0.6 + 0.4 * self.next_rand());
             let drift_x = ox + spread * (14.0 + self.next_rand() * 34.0);
             let lift = 8.0 + self.next_rand() * (14.0 + 14.0 * self.envelope);
             let target = egui::pos2(
                 drift_x.clamp(rect.left() + 4.0, rect.right() - 4.0),
                 (oy - lift).max(rect.top() + 34.0),
             );
-            let flight = if self.next_rand() < 0.6 { FlightKind::Fountain } else { FlightKind::Vortex };
+            let flight = if self.next_rand() < 0.6 {
+                FlightKind::Fountain
+            } else {
+                FlightKind::Vortex
+            };
             let cr1 = self.next_rand();
             let cr2 = self.next_rand();
             let ctrl = bezier_ctrl(egui::pos2(ox, oy), target, flight, cr1, cr2);
             let life = 0.55 + self.next_rand() * 0.45;
             let size = 0.65 + self.next_rand() * 0.55;
-            let glyph = if self.next_rand() < 0.38 { Some(self.next_char()) } else { None };
+            let glyph = if self.next_rand() < 0.38 {
+                Some(self.next_char())
+            } else {
+                None
+            };
             let seed = (self.next_rand() * 4_000_000_000.0) as u32;
             let color_mix = self.next_rand();
             let swirl = (self.next_rand() - 0.5) * 10.0;
@@ -665,13 +701,17 @@ impl VoiceDust {
                 let cw = word_rect.width() / wchars.len() as f32;
                 (word_rect.left() + (ci as f32 + 0.5) * cw, Some(wchars[ci]))
             } else {
-                (word_rect.left() + 1.0 + self.next_rand() * (word_rect.width() - 2.0).max(1.0), None)
+                (
+                    word_rect.left() + 1.0 + self.next_rand() * (word_rect.width() - 2.0).max(1.0),
+                    None,
+                )
             };
             let ty = word_rect.top() + word_rect.height() * (0.28 + 0.44 * self.next_rand());
             let ox = (self.mound_x + (self.next_rand() - 0.5) * rect.width() * 0.34)
                 .clamp(rect.left() + 4.0, rect.right() - 4.0);
             let u_ox = ((ox - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let oy = rect.bottom() - self.mound_height(rect, u_ox, time) * (0.4 + 0.6 * self.next_rand());
+            let oy = rect.bottom()
+                - self.mound_height(rect, u_ox, time) * (0.4 + 0.6 * self.next_rand());
             let target = egui::pos2(tx, ty);
             let cr1 = self.next_rand();
             let cr2 = self.next_rand();
@@ -777,7 +817,12 @@ impl VoiceDust {
                             (c, top_col, 208.0, eq)
                         } else if from_top < 12.0 {
                             let c = ascii_pick(ASCII_MID, boil.tick_seed);
-                            (c, mid_col, 122.0 + 60.0 * (1.0 - from_top / 16.0), lerp_color(eq, hue, 0.3))
+                            (
+                                c,
+                                mid_col,
+                                122.0 + 60.0 * (1.0 - from_top / 16.0),
+                                lerp_color(eq, hue, 0.3),
+                            )
                         } else {
                             (
                                 ascii_pick(ASCII_LIGHT, boil.tick_seed),
@@ -800,9 +845,19 @@ impl VoiceDust {
                             (c, top_col, 206.0, eq)
                         } else if from_top < 12.0 {
                             let c = ascii_pick(ASCII_MID, boil.tick_seed);
-                            (c, mid_col, 116.0 + 62.0 * (1.0 - from_top / 16.0), lerp_color(c_a, eq, 0.7))
+                            (
+                                c,
+                                mid_col,
+                                116.0 + 62.0 * (1.0 - from_top / 16.0),
+                                lerp_color(c_a, eq, 0.7),
+                            )
                         } else {
-                            (ascii_pick(ASCII_LIGHT, boil.tick_seed), deep_col, 86.0, lerp_color(c_a, eq, 0.5))
+                            (
+                                ascii_pick(ASCII_LIGHT, boil.tick_seed),
+                                deep_col,
+                                86.0,
+                                lerp_color(c_a, eq, 0.5),
+                            )
                         }
                     }
                     _ => {
@@ -827,7 +882,12 @@ impl VoiceDust {
                                 eq,
                             )
                         } else {
-                            (ascii_pick(ASCII_LIGHT, boil.tick_seed), lerp_color(c_b, c_a, 0.55), 85.0, eq)
+                            (
+                                ascii_pick(ASCII_LIGHT, boil.tick_seed),
+                                lerp_color(c_b, c_a, 0.55),
+                                85.0,
+                                eq,
+                            )
                         }
                     }
                 };

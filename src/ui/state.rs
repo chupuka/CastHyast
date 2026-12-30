@@ -103,6 +103,8 @@ pub struct CastApp {
     pub(crate) ssh_port_text: String,
     pub(crate) local_port_text: String,
     pub(crate) card_impulse: Spring,
+    pub(crate) housekeeper: crate::perf::MemoryHousekeeper,
+    pub(crate) contour_cache: crate::ui::contour_cache::ContourCache,
     pub(crate) asr_manager: Arc<crate::asr::ModelManager>,
     pub(crate) stream_handle: Option<crate::asr::StreamHandle>,
     pub(crate) stream_text: String,
@@ -120,6 +122,7 @@ pub struct CastApp {
 
 impl CastApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+        crate::perf::register_wake_context(&creation.egui_ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = Color32::TRANSPARENT;
@@ -259,6 +262,8 @@ impl CastApp {
             ssh_port_text,
             local_port_text,
             card_impulse: Spring::new(0.0),
+            housekeeper: crate::perf::MemoryHousekeeper::new(),
+            contour_cache: crate::ui::contour_cache::ContourCache::new(),
         };
         if app.config.asr_mode == crate::config::AsrMode::LocalTinyAsr {
             app.asr_manager.spawn_preload();
@@ -324,13 +329,18 @@ impl CastApp {
         if self.hidden {
             context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.hidden = false;
+            context.request_repaint();
         }
     }
 
     pub(crate) fn hide_window(&mut self, context: &egui::Context) {
         if !self.hidden {
+            if self.autosave_at.take().is_some() {
+                self.config.save();
+            }
             context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+            context.request_repaint();
         }
     }
 

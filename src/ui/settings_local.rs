@@ -1,4 +1,3 @@
-
 use super::error_pill::error_pill;
 use super::*;
 use egui::RichText;
@@ -100,7 +99,8 @@ impl CastApp {
                     0.0005,
                     0.001,
                 );
-                ui.ctx().request_repaint();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
                 let painter = ui.painter().clone();
                 painter.rect_filled(rect, CornerRadius::same(8), Color32::from_white_alpha(14));
                 if progress > 0.001 {
@@ -135,7 +135,8 @@ impl CastApp {
                             egui::Label::new(RichText::new(text).size(10.0).color(C_MUTE))
                                 .truncate(),
                         );
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     crate::asr::lid::LidStatus::Failed(message) => {
                         if !message.is_empty() {
@@ -153,7 +154,8 @@ impl CastApp {
                             )
                             .truncate(),
                         );
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(50));
                     }
                     crate::asr::lid::LidStatus::Ready => {}
                 }

@@ -80,6 +80,7 @@ impl CastApp {
             context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             self.hidden = false;
             crate::paste::reveal_widget_no_activate();
+            context.request_repaint();
         }
     }
 
@@ -133,6 +134,17 @@ impl CastApp {
         } else {
             self.error_revealed = false;
         }
+        let housekeeping_busy = matches!(self.status, Status::Recording | Status::Busy(_))
+            || self.stream_handle.is_some()
+            || self.mic_tester.is_active()
+            || self.paste_rx.is_some();
+        let allow_unload = !self.show_settings;
+        self.housekeeper.tick(
+            housekeeping_busy,
+            allow_unload,
+            &self.asr_manager,
+            &mut self.last_pcm,
+        );
     }
 
     fn fail_recording(&mut self, error: String) {

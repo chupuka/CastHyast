@@ -15,7 +15,7 @@ pub fn reveal(
     let spring_id = scope.with("reveal_spring");
     let (raw_t, active) = spring_value(&context, spring_id, target, dt, 300.0, 28.0, 0.002, 0.02);
     if active {
-        context.request_repaint();
+        crate::perf::request_anim(&context);
     }
     let t = raw_t.clamp(0.0, 1.0);
     if t <= 0.001 && !open {

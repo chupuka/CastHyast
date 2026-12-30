@@ -1,4 +1,3 @@
-
 use super::settings_extra::advanced_section;
 use super::*;
 use crate::config::{PasteSuffix, RecordMode};
@@ -37,7 +36,7 @@ impl CastApp {
                         (spring.pos, spring.settled(0.01, 0.05))
                     });
                     if !settled {
-                        ui.ctx().request_repaint();
+                        crate::perf::request_anim(ui.ctx());
                     }
                     let t_clamped = t.clamp(0.0, 1.0);
                     let visual = rect.shrink((1.0 - t_clamped) * 2.0);
@@ -443,7 +442,8 @@ impl CastApp {
                         painter.rect_filled(fill_rect, CornerRadius::same(8), self.anim_primary);
                     }
                     if active_test || lvl > 0.005 {
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(33));
                     }
                 });
                 ui.add_space(6.0);

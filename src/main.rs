@@ -9,6 +9,7 @@ mod hotkey_capture;
 mod mic_test;
 mod net;
 mod paste;
+mod perf;
 mod retry;
 mod session;
 mod tray;
@@ -262,6 +263,7 @@ fn spawn_show_pipe_server(tx: mpsc::Sender<()>) {
             };
             if ok != 0 && read > 0 {
                 let _ = tx.send(());
+                crate::perf::wake_egui();
             }
         }
         unsafe {
@@ -468,6 +470,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: false,
             ..Default::default()

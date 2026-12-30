@@ -1,7 +1,7 @@
-use egui::Stroke;
 use super::theme::C_MUTE;
 use super::widgets::{glass_rect, text_width};
 use super::*;
+use egui::Stroke;
 use std::time::{Duration, Instant};
 
 const HISTORY_MAX: usize = 5;
@@ -30,7 +30,9 @@ impl CastApp {
         if panel_h <= 0.5 || self.show_settings || self.history.is_empty() {
             return;
         }
-        if panel_h < 4.0 { return; }
+        if panel_h < 4.0 {
+            return;
+        }
         ui.add_space(4.0);
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, panel_h), Sense::hover());
@@ -73,8 +75,8 @@ impl CastApp {
                 };
                 let row_id = ui.make_persistent_id(("history_copied_at", idx));
                 let copied_at: Option<Instant> = ui.ctx().data(|data| data.get_temp(row_id));
-                let recent_copy = copied_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+                let recent_copy =
+                    copied_at.is_some_and(|at| at.elapsed() < Duration::from_millis(900));
                 if recent_copy {
                     ui.ctx().request_repaint_after(Duration::from_millis(60));
                 }
@@ -106,11 +108,12 @@ impl CastApp {
                 );
                 if resp.clicked() {
                     ui.ctx().copy_text(text.clone());
-                    ui.ctx().data_mut(|data| data.insert_temp(row_id, Instant::now()));
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(row_id, Instant::now()));
                     self.card_impulse.impulse(6.0);
                 }
                 if resp.hovered() {
-                    ui.ctx().request_repaint();
+                    crate::perf::request_anim(ui.ctx());
                 }
             }
         });

@@ -1,6 +1,6 @@
-
 pub mod anim;
 pub mod backgrounds;
+pub mod contour_cache;
 pub mod dust_reveal;
 pub mod effects;
 pub mod error_pill;
@@ -129,7 +129,7 @@ impl CastApp {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
                 self.expected_pos = Some(target);
-                ui.ctx().request_repaint();
+                crate::perf::request_anim(ui.ctx());
             }
         }
         if background_drag.drag_stopped() {
@@ -198,7 +198,7 @@ impl CastApp {
                 }
             });
             if downloading {
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
         }
         let closing = !self.show_settings;
@@ -487,19 +487,14 @@ impl CastApp {
         if animating
             || physics_active
             || self.pos_dragging
-            || self.history_open
             || self.hotkey_capturing
-            || matches!(self.status, Status::Recording)
+            || hovered
+            || self.is_busy()
+            || matches!(self.status, Status::Recording | Status::Busy(_))
         {
-            context.request_repaint();
+            crate::perf::request_anim(&context);
         } else {
-            let repaint_ms = if self.is_busy() || hovered {
-                16
-            } else if self.config.eco_background {
-                190
-            } else {
-                33
-            };
+            let repaint_ms = if self.config.eco_background { 200 } else { 100 };
             context.request_repaint_after(Duration::from_millis(repaint_ms));
         }
         let viewport_rect = ui.max_rect();
@@ -558,6 +553,10 @@ impl CastApp {
             let perim_rect = visual_card.shrink(0.5);
             let radius = CARD_R as f32;
             let segments = 128usize;
+            let perim_origin = perim_rect.min;
+            let (perim_points, perim_normals) = self
+                .contour_cache
+                .points_and_normals(perim_rect, radius, segments);
             let head = (time * 0.26).rem_euclid(1.0);
             let (coral, crimson, glint_white) = record_trio(self.anim_primary, self.anim_eq);
             let mut mesh = egui::epaint::Mesh {
@@ -567,16 +566,8 @@ impl CastApp {
             };
             for i in 0..=segments {
                 let t = (i as f32 / segments as f32).rem_euclid(1.0);
-                let point = rounded_rect_point(perim_rect, radius, t);
-                let prev = rounded_rect_point(perim_rect, radius, t - 0.0015);
-                let next = rounded_rect_point(perim_rect, radius, t + 0.0015);
-                let delta = next - prev;
-                let tangent = if delta.length() > 0.0001 {
-                    delta.normalized()
-                } else {
-                    Vec2::new(1.0, 0.0)
-                };
-                let normal = Vec2::new(-tangent.y, tangent.x);
+                let point = perim_origin + perim_points[i];
+                let normal = perim_normals[i];
                 let phase = t * std::f32::consts::TAU;
                 let theme_t = 0.5 + 0.5 * (phase - time * 1.6).sin();
                 let theme_col = lerp_color(self.anim_primary, self.anim_secondary, theme_t);
@@ -682,11 +673,11 @@ impl eframe::App for CastApp {
         }
         self.update_tray_icon();
         self.track_position(context, frame);
-        if matches!(self.status, Status::Recording | Status::Busy(_)) && !self.hidden {
-            context.request_repaint();
+        if !self.hidden && matches!(self.status, Status::Recording | Status::Busy(_)) {
+            crate::perf::request_anim(context);
         }
         if self.hidden {
-            context.request_repaint_after(Duration::from_millis(80));
+            context.request_repaint_after(self.housekeeper.hidden_tick_interval());
         }
     }
 

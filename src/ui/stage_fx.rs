@@ -45,7 +45,6 @@ impl StageFx {
             None => (String::new(), self.title.clone(), 1.0),
         }
     }
-
 }
 
 impl CastApp {
@@ -62,7 +61,8 @@ impl CastApp {
             if self.stage_fx.title.is_empty() {
                 self.stage_fx.title = title.to_string();
             } else {
-                self.stage_fx.prev_title = std::mem::replace(&mut self.stage_fx.title, title.to_string());
+                self.stage_fx.prev_title =
+                    std::mem::replace(&mut self.stage_fx.title, title.to_string());
                 self.stage_fx.title_at = Some(Instant::now());
             }
         }
@@ -110,7 +110,7 @@ impl CastApp {
         );
         self.stage_fx.dust_mix = mix_raw.clamp(0.0, 1.0);
         if mix_anim {
-            ui.ctx().request_repaint();
+            crate::perf::request_anim(ui.ctx());
         }
 
         let collapse_p = self
@@ -156,14 +156,11 @@ impl CastApp {
         if wave_alpha > 0.01 {
             let wave_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 30.0));
             let card = card_rect;
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(wave_rect),
-                |ui| {
-                    ui.set_clip_rect(wave_rect);
-                    ui.multiply_opacity(wave_alpha);
-                    self.draw_wave(ui, card);
-                },
-            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(wave_rect), |ui| {
+                ui.set_clip_rect(wave_rect);
+                ui.multiply_opacity(wave_alpha);
+                self.draw_wave(ui, card);
+            });
         }
 
         if busy_alpha > 0.01 {
@@ -181,27 +178,34 @@ impl CastApp {
         }
 
         if dust_alpha > 0.01 {
-            let dust_text = if self.stream_text.is_empty() {
-                self.stage_fx.last_dust_text.clone()
+            let theme_id = super::theme::theme_for_id(&self.config.theme).id;
+            let accent = self.anim_primary;
+            let accent2 = self.anim_secondary;
+            let eq = self.anim_eq;
+            let level = self.current_level;
+            let dust = &mut self.voice_dust;
+            let stream_text = self.stream_text.as_str();
+            let last_dust_text = self.stage_fx.last_dust_text.as_str();
+            let text: &str = if stream_text.is_empty() {
+                last_dust_text
             } else {
-                self.stream_text.clone()
+                stream_text
             };
             let card = card_rect;
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(rect),
-                |ui| {
-                    ui.set_clip_rect(rect);
-                    ui.multiply_opacity(dust_alpha);
-                    self.draw_voice_dust_stage(ui, card, &dust_text);
-                },
-            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.set_clip_rect(rect);
+                ui.multiply_opacity(dust_alpha);
+                super::stream_text::draw_voice_dust_stage(
+                    ui, card, text, dust, accent, accent2, eq, level, theme_id,
+                );
+            });
         }
 
         if !active && collapse_p < 1.0 {
             let painter = ui.painter().clone().with_clip_rect(card_rect);
             let (bright, deep, _) = super::theme::record_trio(self.anim_primary, self.anim_eq);
             draw_collapse_streak(&painter, card_rect, rect, collapse_p, bright, deep);
-            ui.ctx().request_repaint();
+            crate::perf::request_anim(ui.ctx());
         }
     }
 }
@@ -233,7 +237,12 @@ fn draw_collapse_streak(
         let mult = [2.4, 1.5, 0.75][layer];
         let alpha = [22.0, 65.0, 210.0][layer] * fade;
         let col = lerp_color(bright, deep, layer as f32 * 0.3);
-        let col = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), (alpha as u8).min(235));
+        let col = egui::Color32::from_rgba_unmultiplied(
+            col.r(),
+            col.g(),
+            col.b(),
+            (alpha as u8).min(235),
+        );
         painter.line_segment(
             [
                 egui::pos2(center.x - half_w * mult * 0.55, center.y + y_jitter),

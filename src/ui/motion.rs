@@ -1,5 +1,5 @@
 use super::spring::Spring;
-use super::theme::{rounded_mask, rounded_rect_point, CARD_MARGIN, CARD_R};
+use super::theme::{rounded_mask, CARD_MARGIN, CARD_R};
 use super::CastApp;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use std::time::Instant;
@@ -281,18 +281,23 @@ impl WindowMotion {
         ripple || wave
     }
 
-    pub fn draw_specular(&self, painter: &egui::Painter, rect: Rect) {
+    pub fn draw_specular(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        contour_cache: &mut super::contour_cache::ContourCache,
+    ) {
         let spec = egui::pos2(self.spec_x.pos, self.spec_y.pos);
         let inset = rect.shrink(0.5);
         let radius = CARD_R as f32;
         let samples = 180usize;
         let glow_radius = 80.0f32;
         let bottom_limit = inset.bottom() - 1.5;
+        let origin = inset.min;
+        let points = contour_cache.points(inset, radius, samples);
         for index in 0..samples {
-            let t0 = index as f32 / samples as f32;
-            let t1 = (index + 1) as f32 / samples as f32;
-            let p0 = rounded_rect_point(inset, radius, t0);
-            let p1 = rounded_rect_point(inset, radius, t1);
+            let p0 = origin + points[index];
+            let p1 = origin + points[index + 1];
             let mid = p0.lerp(p1, 0.5);
             if mid.y > bottom_limit
                 && mid.x > inset.left() + radius
@@ -486,7 +491,7 @@ impl CastApp {
         if let Some(pos) = self.backgrounds.motion.snap_position(dt) {
             context.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             self.expected_pos = Some(pos);
-            context.request_repaint();
+            crate::perf::request_anim(context);
             if was_snapping && !self.backgrounds.motion.is_snapping() {
                 self.config.window_x = Some(pos.x);
                 self.config.window_y = Some(pos.y);

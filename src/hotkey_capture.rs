@@ -32,7 +32,11 @@ pub fn parse_checked(spec: &str) -> Result<HotKey, String> {
     if !is_function_key(code) && !has_ctrl_alt_win {
         return Err("Добавьте Ctrl, Alt или Win (либо выберите F1–F12)".to_string());
     }
-    let mods = if modifiers.is_empty() { None } else { Some(modifiers) };
+    let mods = if modifiers.is_empty() {
+        None
+    } else {
+        Some(modifiers)
+    };
     Ok(HotKey::new(mods, code))
 }
 
@@ -255,7 +259,7 @@ impl crate::ui::CastApp {
         if !self.hotkey_capturing {
             return;
         }
-        ui.ctx().request_repaint();
+        crate::perf::request_anim(ui.ctx());
         let events: Vec<egui::Event> = ui.ctx().input(|input| input.events.clone());
         let mut captured: Option<String> = None;
         for event in &events {

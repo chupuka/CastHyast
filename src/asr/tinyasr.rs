@@ -1,7 +1,7 @@
 use crate::api::{self, WorkerEvent};
 use crate::config::AppConfig;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,27 +22,97 @@ pub fn model_dir() -> PathBuf {
 }
 
 pub fn model_path() -> PathBuf {
+    model_dir().join("tinyasr-en-ru.tzf")
+}
+
+fn model_archive_path() -> PathBuf {
     model_dir().join("tinyasr-en-ru.tzf.gz")
 }
 
 pub fn vad_path() -> PathBuf {
+    model_dir().join("silero_vad.onnx")
+}
+
+fn vad_archive_path() -> PathBuf {
     model_dir().join("silero_vad.onnx.gz")
 }
 
-fn part_path(final_path: &PathBuf) -> PathBuf {
+fn part_path(final_path: &Path) -> PathBuf {
     let mut name = final_path.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
     final_path.with_file_name(name)
 }
 
 pub fn model_present() -> bool {
-    non_empty(&model_path()) && non_empty(&vad_path())
+    (non_empty(&model_path()) || non_empty(&model_archive_path()))
+        && (non_empty(&vad_path()) || non_empty(&vad_archive_path()))
 }
 
-fn non_empty(path: &PathBuf) -> bool {
+pub(crate) fn non_empty(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.len() > 0)
         .unwrap_or(false)
+}
+
+pub(crate) fn unpack_gz_file(archive: &Path, raw: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = raw.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку моделей: {e}"))?;
+    }
+    let part = part_path(raw);
+    let _ = std::fs::remove_file(&part);
+    let src = std::fs::File::open(archive).map_err(|e| format!("Архив модели не читается: {e}"))?;
+    let mut decoder = flate2::read::GzDecoder::new(src);
+    let mut dst = std::fs::File::create(&part)
+        .map_err(|e| format!("Не удалось создать файл распаковки модели: {e}"))?;
+    match std::io::copy(&mut decoder, &mut dst) {
+        Ok(size) if size > 0 => {
+            if let Err(error) = dst.flush() {
+                drop(dst);
+                let _ = std::fs::remove_file(&part);
+                return Err(format!(
+                    "Не удалось сохранить распакованную модель: {error}"
+                ));
+            }
+        }
+        Ok(_) => {
+            drop(dst);
+            let _ = std::fs::remove_file(&part);
+            return Err("Распакованный файл модели пуст".to_string());
+        }
+        Err(error) => {
+            drop(dst);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("Не удалось распаковать файл модели: {error}"));
+        }
+    }
+    drop(dst);
+    if raw.exists() {
+        std::fs::remove_file(raw)
+            .map_err(|e| format!("Не удалось заменить старый файл модели: {e}"))?;
+    }
+    if let Err(error) = std::fs::rename(&part, raw) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "Не удалось сохранить распакованную модель: {error}"
+        ));
+    }
+    let _ = std::fs::remove_file(archive);
+    Ok(raw.to_path_buf())
+}
+
+pub(crate) fn ensure_raw_file(raw: &Path, archive: &Path) -> Result<PathBuf, String> {
+    if non_empty(raw) {
+        return Ok(raw.to_path_buf());
+    }
+    if !non_empty(archive) {
+        return Err(format!("Файл модели не найден: {}", raw.display()));
+    }
+    unpack_gz_file(archive, raw)
+}
+
+pub(crate) fn ensure_vad_raw() -> Result<PathBuf, String> {
+    ensure_raw_file(&vad_path(), &vad_archive_path())
 }
 
 fn warmup_models(models: &tinyasr::Models) {
@@ -63,7 +133,7 @@ fn warmup_models(models: &tinyasr::Models) {
     }));
 }
 
-pub fn words_to_text(words: &[tinyasr::Word]) -> String {
+fn words_to_text_iter<'a>(words: impl Iterator<Item = &'a tinyasr::Word>) -> String {
     let mut text = String::new();
     for word in words {
         if word.text.is_empty() {
@@ -79,6 +149,10 @@ pub fn words_to_text(words: &[tinyasr::Word]) -> String {
         }
     }
     text
+}
+
+pub fn words_to_text(words: &[tinyasr::Word]) -> String {
+    words_to_text_iter(words.iter())
 }
 
 const STATE_MISSING: u8 = 0;
@@ -127,6 +201,7 @@ pub struct ModelManager {
     last_audio_ms: AtomicU64,
     last_infer_ms: AtomicU64,
     last_rtf_ready: AtomicBool,
+    last_used: Mutex<Instant>,
 }
 
 impl ModelManager {
@@ -140,6 +215,7 @@ impl ModelManager {
             last_audio_ms: AtomicU64::new(0),
             last_infer_ms: AtomicU64::new(0),
             last_rtf_ready: AtomicBool::new(false),
+            last_used: Mutex::new(Instant::now()),
         }
     }
 
@@ -209,6 +285,22 @@ impl ModelManager {
             .unwrap_or(false)
     }
 
+    pub fn note_used(&self) {
+        if let Ok(mut guard) = self.last_used.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    pub fn unload_idle_models(&self) {
+        let removed = self.models.lock().ok().and_then(|mut guard| guard.take());
+        self.preload_started.store(false, Ordering::Relaxed);
+        if let Some(models) = removed {
+            drop(models);
+            self.lid.unload();
+        }
+        crate::perf::trim_working_set();
+    }
+
     pub fn start_download(self: &Arc<Self>, config: AppConfig) {
         if self.is_downloading() {
             return;
@@ -248,10 +340,15 @@ impl ModelManager {
 
     pub fn delete_model(&self) {
         self.progress.cancel.store(true, Ordering::Relaxed);
-        let _ = std::fs::remove_file(model_path());
-        let _ = std::fs::remove_file(part_path(&model_path()));
-        let _ = std::fs::remove_file(vad_path());
-        let _ = std::fs::remove_file(part_path(&vad_path()));
+        for path in [
+            model_path(),
+            model_archive_path(),
+            vad_path(),
+            vad_archive_path(),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(part_path(&path));
+        }
         *self.models.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.lid.remove();
         self.last_rtf_ready.store(false, Ordering::Relaxed);
@@ -277,17 +374,20 @@ impl ModelManager {
     }
 
     pub fn ensure_models(&self) -> Result<Arc<tinyasr::Models>, String> {
+        self.note_used();
         let mut cache = self.models.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(models) = cache.as_ref() {
             return Ok(Arc::clone(models));
         }
-        let model_gz = std::fs::read(model_path())
+        let model_raw = ensure_raw_file(&model_path(), &model_archive_path())
             .map_err(|e| format!("Локальная модель не читается: {e}"))?;
-        let vad_gz = std::fs::read(vad_path()).map_err(|e| format!("Файл VAD не читается: {e}"))?;
-        let asr_bytes = decompress_gz(&model_gz)?;
-        let vad_bytes = decompress_gz(&vad_gz)?;
+        let vad_raw = ensure_vad_raw().map_err(|e| format!("Файл VAD не читается: {e}"))?;
+        let asr_bytes =
+            std::fs::read(&model_raw).map_err(|e| format!("Локальная модель не читается: {e}"))?;
+        let vad_bytes =
+            std::fs::read(&vad_raw).map_err(|e| format!("Файл VAD не читается: {e}"))?;
         if asr_bytes.is_empty() || vad_bytes.is_empty() {
-            return Err("Распакованные файлы модели пусты — скачайте модель заново".to_string());
+            return Err("Файлы модели пусты — скачайте модель заново".to_string());
         }
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tinyasr::Models::load(tinyasr::Files {
@@ -295,6 +395,8 @@ impl ModelManager {
                 vad: &vad_bytes,
             })
         }));
+        drop(asr_bytes);
+        drop(vad_bytes);
         let loaded = match loaded {
             Ok(result) => result,
             Err(payload) => {
@@ -307,27 +409,14 @@ impl ModelManager {
         let mut models =
             loaded.map_err(|e| format!("Не удалось загрузить локальную модель: {e}"))?;
         let threads = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
+            .map(|count| (count.get() / 2).clamp(2, 4))
+            .unwrap_or(4);
         models.set_threads(threads);
         warmup_models(&models);
         let models = Arc::new(models);
         *cache = Some(Arc::clone(&models));
         Ok(models)
     }
-}
-
-pub(crate) fn decompress_gz(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
-        return Ok(bytes.to_vec());
-    }
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
-    let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|e| format!("Не удалось распаковать файл модели: {e}"))?;
-    Ok(out)
 }
 
 async fn download_with_fallback(
@@ -358,8 +447,12 @@ async fn download_pair(
 ) -> Result<(), String> {
     progress.received.store(0, Ordering::Relaxed);
     progress.total.store(0, Ordering::Relaxed);
-    download_one(client, MODEL_URL, &model_path(), progress).await?;
-    download_one(client, VAD_URL, &vad_path(), progress).await?;
+    let model_archive = model_archive_path();
+    download_one(client, MODEL_URL, &model_archive, progress).await?;
+    unpack_gz_file(&model_archive, &model_path())?;
+    let vad_archive = vad_archive_path();
+    download_one(client, VAD_URL, &vad_archive, progress).await?;
+    unpack_gz_file(&vad_archive, &vad_path())?;
     Ok(())
 }
 
@@ -523,18 +616,19 @@ fn drain_commands(
     rx: &mpsc::Receiver<StreamCmd>,
     first: StreamCmd,
 ) -> (Vec<f32>, Option<Vec<f32>>, bool) {
-    let mut commands = vec![first];
-    while let Ok(next) = rx.try_recv() {
-        commands.push(next);
-    }
     let mut merged_push = Vec::new();
     let mut finish_tail: Option<Vec<f32>> = None;
     let mut cancelled = false;
-    for command in commands {
+    let mut command = first;
+    loop {
         match command {
             StreamCmd::Push(chunk) => merged_push.extend_from_slice(&chunk),
             StreamCmd::Finish(tail) => finish_tail = Some(tail),
             StreamCmd::Cancel => cancelled = true,
+        }
+        match rx.try_recv() {
+            Ok(next) => command = next,
+            Err(_) => break,
         }
     }
     (merged_push, finish_tail, cancelled)
@@ -875,7 +969,5 @@ fn apply_stream_events(
 }
 
 fn current_stream_text(committed: &[tinyasr::Word], partial: &[tinyasr::Word]) -> String {
-    let mut joined = committed.to_vec();
-    joined.extend(partial.iter().cloned());
-    words_to_text(&joined)
+    words_to_text_iter(committed.iter().chain(partial.iter()))
 }

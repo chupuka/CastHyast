@@ -9,9 +9,26 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::time::{Duration, Instant};
 
+type SharedHotKeyReceiver =
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<GlobalHotKeyEvent>>>;
+
+fn shared_hotkey_receiver() -> SharedHotKeyReceiver {
+    static CELL: std::sync::OnceLock<SharedHotKeyReceiver> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<GlobalHotKeyEvent>();
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            let _ = tx.send(event);
+            crate::perf::wake_egui();
+        }));
+        std::sync::Arc::new(std::sync::Mutex::new(rx))
+    })
+    .clone()
+}
+
 pub struct Watcher {
     manager: GlobalHotKeyManager,
     current: HotKey,
+    rx: SharedHotKeyReceiver,
 }
 
 impl Watcher {
@@ -19,10 +36,15 @@ impl Watcher {
         let manager =
             GlobalHotKeyManager::new().map_err(|e| format!("Горячая клавиша недоступна: {e}"))?;
         let current = crate::hotkey_capture::parse_checked(spec)?;
+        let rx = shared_hotkey_receiver();
         manager
             .register(current)
             .map_err(|e| format!("Не удалось зарегистрировать {}: {e}", spec))?;
-        Ok(Self { manager, current })
+        Ok(Self {
+            manager,
+            current,
+            rx,
+        })
     }
 
     pub fn set(&mut self, spec: &str) -> Result<(), String> {
@@ -57,7 +79,8 @@ impl Watcher {
 
     pub fn poll_all(&self) -> Vec<HotKeyState> {
         let mut states = Vec::new();
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        while let Ok(event) = rx.try_recv() {
             if event.id == self.current.id {
                 states.push(event.state);
             }

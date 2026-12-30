@@ -51,12 +51,8 @@ impl AudioBuffer {
     }
 
     pub fn take_all(&self) -> Vec<i16> {
-        let mut all = Vec::with_capacity(48_000 * 60);
-        {
-            let mut guard = self.lock();
-            std::mem::swap(&mut guard.history, &mut all);
-        }
-        all
+        let mut guard = self.lock();
+        std::mem::take(&mut guard.history)
     }
 
     pub fn clear(&self) {

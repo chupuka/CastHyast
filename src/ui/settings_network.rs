@@ -1,4 +1,3 @@
-
 use super::anim::reveal;
 use super::settings_extra::{advanced_section, draw_chevron};
 use super::*;
@@ -87,11 +86,7 @@ impl CastApp {
             let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
             let painter = ui.painter().clone();
-            let title_color = if response.hovered() {
-                C_TEXT
-            } else {
-                C_FAINT
-            };
+            let title_color = if response.hovered() { C_TEXT } else { C_FAINT };
             painter.text(
                 egui::pos2(rect.left() + 4.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -257,7 +252,7 @@ impl CastApp {
                             self.spawn_exit_ip_check();
                         }
                         if checking {
-                            ui.ctx().request_repaint();
+                            crate::perf::request_anim(ui.ctx());
                         }
                     });
                     if !connected
@@ -405,7 +400,7 @@ impl CastApp {
                                 },
                             );
                             if generating {
-                                ui.ctx().request_repaint();
+                                crate::perf::request_anim(ui.ctx());
                             }
                             let gen_resp = gen_resp.on_hover_text("Сгенерировать ключ");
                             if gen_resp.clicked() && !generating {
