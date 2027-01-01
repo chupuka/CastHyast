@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo.gif" alt="CastHyast demo" width="586">
+  <img src="docs/media/demo.gif" alt="CastHyast demo" width="690">
 </p>
 
 ## Quick Start
@@ -50,10 +50,6 @@ Single `.exe` built on `eframe`/`egui` + `glow` (OpenGL 3.3). No Electron, no We
 <details>
 <summary>Setting up Groq and Whisper</summary>
 
-<p align="center">
-  <img src="docs/media/settings_whisper.png" alt="Whisper settings tab" width="530">
-</p>
-
 1. Create a free key at [console.groq.com](https://console.groq.com) (**API Keys → Create API Key**, `gsk_...` format).
 2. Open **Whisper** in CastHyast settings and paste the key. Leave the base URL at `https://api.groq.com/openai/v1`.
 3. Default model: `whisper-large-v3-turbo`; `whisper-large-v3` and `whisper-base` are also available.
@@ -65,10 +61,6 @@ No key or network? Local TinyASR works offline after its model is downloaded on 
 
 <details>
 <summary>System and Network tabs</summary>
-
-<p align="center">
-  <img src="docs/media/settings_system.png" alt="System settings tab" width="530">
-</p>
 
 | Setting | Description |
 | --- | --- |
@@ -89,7 +81,7 @@ The **Check** button in network settings reports your connection's external IP.
 <summary>Widget and themes</summary>
 
 <p align="center">
-  <img src="docs/media/widget_idle.png" alt="CastHyast idle pill" width="530">
+  <img src="docs/media/widget_idle.png" alt="CastHyast idle pill" width="431">
 </p>
 
 | Theme | Look |

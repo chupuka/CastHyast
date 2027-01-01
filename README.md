@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/demo.gif" alt="CastHyast demo" width="586">
+  <img src="docs/media/demo.gif" alt="CastHyast demo" width="690">
 </p>
 
 ## Быстрый старт
@@ -50,10 +50,6 @@ irm https://raw.githubusercontent.com/chupuka/CastHyast/master/install.ps1 | iex
 <details>
 <summary>Настройка Groq и Whisper</summary>
 
-<p align="center">
-  <img src="docs/media/settings_whisper.png" alt="Вкладка Whisper" width="530">
-</p>
-
 1. Создай бесплатный ключ на [console.groq.com](https://console.groq.com) (**API Keys → Create API Key**, формат `gsk_...`).
 2. Открой **Whisper** в настройках CastHyast и вставь ключ. Базовый URL `https://api.groq.com/openai/v1` менять не нужно.
 3. Модель по умолчанию — `whisper-large-v3-turbo`; также доступны `whisper-large-v3` и `whisper-base`.
@@ -65,10 +61,6 @@ irm https://raw.githubusercontent.com/chupuka/CastHyast/master/install.ps1 | iex
 
 <details>
 <summary>Вкладки «Система» и «Сеть»</summary>
-
-<p align="center">
-  <img src="docs/media/settings_system.png" alt="Вкладка Система" width="530">
-</p>
 
 | Параметр | Описание |
 | --- | --- |
@@ -89,7 +81,7 @@ irm https://raw.githubusercontent.com/chupuka/CastHyast/master/install.ps1 | iex
 <summary>Виджет и темы</summary>
 
 <p align="center">
-  <img src="docs/media/widget_idle.png" alt="Плашка CastHyast в ожидании" width="530">
+  <img src="docs/media/widget_idle.png" alt="Плашка CastHyast в ожидании" width="431">
 </p>
 
 | Тема | Визуал |
