@@ -14,7 +14,7 @@ if (-not $asset) {
 }
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exePath -Headers $headers
+Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exePath -Headers $headers -UseBasicParsing
 
 $installDir = [System.IO.Path]::GetFullPath($installDir).TrimEnd('\')
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
